@@ -1,6 +1,6 @@
 ---
 name: kabu-notify
-description: Notify and ask the user on their phone through Kabu. Use when the user wants to be told or asked on their phone (notify me, ping me, ask me before you...), when long work finishes, fails or is blocked while they may be away, before an irreversible or production action that needs their approval, when they must pick an option or type an answer, and to show a long run's session progress. Runs the kabu CLI that ships with this plugin.
+description: Notify, ask or interview the user on their phone through Kabu. Use for live prompt clarification, approvals, choices, spoken or written answers, milestones, blockers and completion. Runs the kabu CLI that ships with this plugin.
 allowed-tools: Bash(kabu:*)
 ---
 
@@ -29,6 +29,8 @@ an API key yourself.
 ## When
 
 - Notify when work of more than a few minutes ends, fails or is blocked, and at milestones of a long run; not every step.
+- `kabu tasks start`, `done` and `fail` already tell the user: send nothing for the same news, unless it has a file or a
+  link.
 - Ask before anything irreversible or production-facing (deploys, migrations, deleting data, force-pushes, messages to
   other people) and when only the user can decide. No answer is never a yes.
 - Title up to 120 characters, detail in the message (8192). Never send secrets; `--sensitive` hides the content on the
@@ -49,19 +51,34 @@ It prints `{"ok": true, "id": "msg_…", "status": "sent", "attachments": 0, "pr
 
 ## Ask
 
+Choose by the answer you need, not by the shortest command. A bare ask shows **Approve / Reject**.
+Reserve it for an action needing permission. For “What should change?” use `--type text`. For “Which
+direction?” offer 2–4 distinct `-c` labels and explain your recommendation in the message. For multiple
+selections use `--type multi`. Keep a transcript or an alternate reply separate from authorization.
+
 `kabu ask` blocks until the user answers or the ask expires (`--expires-in`, default 300 seconds), so give the shell
 call a longer timeout (Claude Code: 600000 ms).
 
+New approvals and choices offer both a note and a written alternative by default. Read
+`comment` with the decision. A note on approval still authorizes the action. A reply to a confirm closes it
+without permission and exits 10 with `decision` set to `respond`. Read `text`, address it and ask again if needed.
+For choices, a written alternative returns `text` instead of a selection. Use `--no-reply` for strict option IDs.
+`--no-comment` hides the note field.
+With MCP, set `ask.allow_comment` or `ask.allow_reply` to false to opt out. For an urgent call use `call.ring` alongside `ask`.
+
 | To | Run | Then |
 |---|---|---|
-| Approve or reject | `kabu ask "Deploy v1.4.2 to prod?" "Canary green for 30 min"` | exit 0 approved, 10 rejected |
+| Approve or reject | `kabu ask "Deploy v1.4.2 to prod?" "Canary green for 30 min"` | exit 0 approved, 10 rejected or replied |
+| Urgent blocker, calls opted in and `kabu whoami` reports `calls: true` | `kabu ask --call "Roll back?"` | Wait for the answer; a missed call is not approval |
 | Approve an exact action | add `--action db.migrate --args '{"version": 42}' --irreversible` | same |
-| Pick one | `kabu ask "Which environment?" -c staging -c production` | read `option` |
-| Pick several | `kabu ask "Which checks?" -c lint -c tests -c e2e --type multi` | read `choices` |
+| Pick one | `kabu ask "Which environment?" -c staging -c production` | read `text` or `option` |
+| Pick several | `kabu ask "Which checks?" -c lint -c tests -c e2e --type multi` | read `text` or `choices` |
 | Get a typed answer | `kabu ask "Name for the release?" --type text` | read `text` |
 
-The answer is one JSON object with `outcome`, `decision`, `option`, `choices` and `text`. A choice exits 0 whatever
-is picked, so branch on `option`; for yes or no, use the approve-or-reject form, not `-c yes -c no`. `option` is the
+In an action's arguments, write an ID beyond 9007199254740991 as a string; a number that large is refused.
+
+The answer is one JSON object with `outcome`, `decision`, `option`, `choices`, `comment` and `text`. A choice exits 0 for any answer.
+Check `text` before using `option` or `choices`. For yes or no, use the approve-or-reject form. `option` is the
 picked option's id: its label in lower case, with `_` for every character but an ASCII letter or digit and none at
 either end (`-c "Roll back"` gives `roll_back`, `-c "Ship it."` gives `ship_it`). For a label with punctuation or
 accents, set your own id: `-c "eu:Prod (EU)"` answers `eu`.
@@ -119,6 +136,8 @@ hashed ids, the client's name and the session's project leave the machine. Your 
   `kabu project set NAME --dir DIR`, names that workspace once for every agent; never pick a name yourself.
 - `--dry-run` on `send` or `ask`: the API checks it and shows the push; nothing is sent.
 - `kabu COMMAND --help`: every option and its limit.
+- For one project, show the user `kabu guide --rules` to paste into its instructions. For one tool across projects,
+  have the user run `kabu agents setup` in a terminal, review the changes and confirm. Never confirm for them.
 - Only when the user asks for every coding agent on the computer to use Kabu: `kabu agents install --dry-run` shows
   what it would write, then `kabu agents install` puts Kabu's rules in each agent's global instructions (`kabu agents
   status` shows which have them). Never run it otherwise: it writes outside this project.
@@ -131,3 +150,19 @@ that take a project, `kabu mcp` fills in the one `kabu send` would name, at each
 project; the server names the agent after your client. Pass either only when the user names another.
 `ask_human` and `wait_for_human_answer` wait 25 s; to wait until the human replies, pass `max_wait_seconds: 3600`.
 If either still returns an `id`, call `wait_for_human_answer` with it again.
+
+For a fuzzy brief, use `start_interview` with project, agent, goal, and a `brief_schema` array of
+`key`, `label`, `description`, and `proposed` defaults. Use `interview_say` for a few material questions.
+Give each a recommended answer, Markdown `rich` and natural `spoken` sentences. Keep calling
+`interview_listen` with `session_id` and the previous `next_cursor` as `cursor`, even after empty holds.
+Respect pauses, revisions and direct edits. Merge accepted `values` with `interview_update_brief`.
+When complete, request review with `end_interview` and keep listening. Only act on `confirmed_brief`
+from a confirmed interview. End, silence and a draft are not consent.
+
+CLI loop for a coding agent: start with `kabu interview --goal "Topic" --schema brief.json --once`.
+Send the first proposal via `kabu interview say ID --rich "..." --spoken "..."`. Run
+`kabu interview listen ID --next --cursor 0` as a blocking call. On a page, process all events, answer
+or update the brief **before** waiting again, then pass the last listen's `next_cursor`. When tools have
+a short timeout use `--once` and immediately repeat empty holds. Never schedule periodic checks or run a
+passive follower instead of handling turns. The default JSON-lines follower is for programs that consume
+stdout continuously, not a tool that only shows output at process exit.
