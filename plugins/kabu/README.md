@@ -32,7 +32,7 @@ Then log in, below, and restart the session, so the skill, the MCP server and th
 
 ## Log in
 
-Connect this computer once. In the Kabu app, open Connect a computer and enter the code it prints (or open the link
+Connect this computer once. In the Kabu app, open Settings → Connect a computer and enter the code it prints (or open the link
 it prints in a browser); an admin or owner of the workspace must approve it. Its own key is then saved to
 `~/.config/kabu/config.json` (mode 600), and the skill, the MCP server and the hooks all use it. No key goes in any
 plugin or agent config.
@@ -50,10 +50,14 @@ shows you the code. Claude Code puts the plugin's `bin/` on the PATH of the agen
 | Claude Code | `~/.claude/plugins/cache/ai-agentics/kabu/<version>/bin/kabu` |
 | Copilot CLI | `~/.copilot/installed-plugins/ai-agentics/kabu/bin/kabu` |
 
-Or install it on your PATH: `mkdir -p ~/.local/bin && curl -fsSL https://usekabu.com/kabu -o ~/.local/bin/kabu && chmod +x ~/.local/bin/kabu`.
+Or install it on your PATH: `curl --create-dirs -fsSL https://usekabu.com/kabu -o ~/.local/bin/kabu && chmod +x ~/.local/bin/kabu && export PATH="$HOME/.local/bin:$PATH"`.
 Check the login with `kabu whoami`.
 
 ## Every agent on this computer
+
+Already paired? Run `kabu agents setup` in a terminal to choose one detected tool and preview its global
+instructions. Press Enter to skip. For just one project, paste the output of `kabu guide --rules` into its
+`AGENTS.md` or equivalent. Start a new session and ask the agent to send a test question with `kabu ask`.
 
 The plugin's skill reaches the client it is installed in. To have every coding agent on this computer ask and update
 you through Kabu (Claude Code and every Copilot home, Codex, Gemini CLI, pi and OpenCode; Cursor gets the text to paste
@@ -104,6 +108,8 @@ The plugin starts an MCP server named `kabu` as `python3 bin/kabu mcp`. It relay
 `ask_human`, `wait_for_human_answer` and `upload_file_for_human`. For the tools that take a project it fills in the
 project `kabu send` would name (Projects, above), at each call, unless your key is bound to a project. Check it with
 `/mcp` in Claude Code or Copilot CLI.
+For a conversation use `start_interview`, `interview_say`, `interview_listen`, `interview_update_brief` and
+`end_interview`. Ending requests review; only a `confirmed_brief` is approval.
 It reads the login saved by `kabu login --device`, which works in both clients. Settings such as `KABU_API_KEY` and
 `KABU_BASE_URL` reach it only if the client passes your shell's environment on to its MCP servers, so prefer the
 saved login.

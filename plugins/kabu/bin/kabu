@@ -3,15 +3,20 @@
 
 Commands:
   kabu send [TITLE] MESSAGE     notify; `kabu "message"` with no command does the same
-  kabu ask QUESTION [MESSAGE]   ask and wait for the answer; `kabu --ask "Q?"` does the same
+  kabu ask QUESTION [MESSAGE]   permission only by default; use -c per choice or --type text for an open question
   kabu status MSG_ID            a message as the API has it (--wait N holds while an ask is pending)
   kabu whoami                   what the key can do, and the project and agent kabu would send
   kabu project                  the project a send here would name, and why (no API call)
   kabu project set|unset|list   name a folder's project for every agent, subfolder and worktree in it, without a file
   kabu session start|update|end a session and its Live Activity (--headline, --progress N/M when measured)
-  kabu login                    save --api-key KEY, or connect this computer with --device
+  kabu interview --goal G --schema FILE --once   invite for one prompt and return the id immediately
+  kabu interview say|listen|update|end     agents: listen ID --next --cursor N returns on the next human turn
+  kabu tasks                    the open tasks a person left in Kabu for an agent on their computer
+  kabu tasks listen|start|done|fail   agents: wait for tasks, take one before doing it, say how it ended
+  kabu login                    press Enter to pair this computer, or use --device to get a code directly
   kabu mcp                      Kabu's MCP tools on stdin and stdout, for an agent harness to start
-  kabu guide                    Kabu's rules for coding agents, then every command (also: kabu help agents)
+  kabu guide                    rules and examples; --rules prints just the Markdown for AGENTS.md
+  kabu agents setup             optionally add Kabu to one coding agent after reviewing its rules
   kabu agents install|status|uninstall  put those rules in every coding agent's global instructions, opt-in
   kabu help COMMAND             one command's options and examples (same as kabu COMMAND --help)
 
@@ -20,10 +25,11 @@ agents are live, as their hooks wrote it on this machine and one kabu presence r
 --harness claude|copilot|codex|gemini|cursor|pi adds the hook (pi: an extension) to a harness's settings (the Kabu
 plugin has it for Claude Code and Copilot CLI), and uninstall takes it out; kabu presence herdr on adds Herdr's view.
 
-Output is one JSON object on stdout. An error is one JSON line on stderr, {"error": {"code", "message", "hint"}};
+Output is one JSON object on stdout (JSON lines while following an interview or listening for tasks). An error is one JSON line on stderr, {"error": {"code", "message", "hint"}};
 the hint is the next step, usually a corrected command. Nothing is ever coloured.
 Exit codes: 0 ok (an ask approved, or a choice or text answered), 2 usage or validation error (nothing was sent),
-3 network or API error, or an answer kabu does not know, 10 rejected, 20 expired, 21 cancelled or deleted, 130 interrupted.
+3 network or API error, or an answer kabu does not know, 10 rejected or replied to a confirm, 20 expired, 21 cancelled or deleted, 130 interrupted.
+kabu tasks: 4 leave the task alone, 5 this computer started it before, 20 listen --timeout passed with nothing.
 Environment: KABU_API_KEY, KABU_BASE_URL (default https://usekabu.com), KABU_PROJECT, KABU_AGENT, KABU_SOURCE,
 KABU_SESSION, KABU_AUTO_SESSION=1 (an automatic session per host, project and agent), KABU_CONFIG_PATH (default
 ~/.config/kabu/config.json, written by kabu login, mode 600; kabu project set writes projects.json beside it),
@@ -37,14 +43,16 @@ import calendar
 from dataclasses import dataclass, field
 import difflib
 import functools
-import getpass
 import hashlib
 import hmac
 import http.client
+import io
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
+import random
 import re
 import shlex
 import shutil
@@ -58,10 +66,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, NoReturn, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, NoReturn, Optional, Sequence, Set, Tuple
 
-VERSION = "2.8.0"
+VERSION = "2.21.0"
 EXIT_OK, EXIT_USAGE, EXIT_TRANSPORT = 0, 2, 3
+EXIT_NOT_YOURS, EXIT_STARTED_BEFORE = 4, 5  # kabu tasks: leave the task alone; this computer started it before
 EXIT_REJECTED, EXIT_EXPIRED, EXIT_CANCELLED = 10, 20, 21  # an ask's outcomes; login --device: denied, expired
 DEFAULT_BASE_URL = "https://usekabu.com"
 WAIT = 25  # seconds the API may hold one request for a pending ask (the contract allows 0 to 50)
@@ -91,6 +100,7 @@ class CliError(Exception):
     hint: str
     exit: int = EXIT_USAGE
     extra: JSON = field(default_factory=dict)
+    after: float = 0.0  # the seconds its Retry-After asks for; never printed
 
 
 def error_line(e: CliError) -> str:
@@ -99,10 +109,18 @@ def error_line(e: CliError) -> str:
     return re.sub(r"kabu_(live|test)_sk_\w+", r"kabu_\1_sk_***", line)
 
 
-def emit(obj: JSON, code: int = EXIT_OK, sort: bool = False) -> int:
-    """Print a command's one JSON object, and return its exit code."""
-    print(json.dumps(obj, sort_keys=sort))
+def emit(obj: JSON, code: int = EXIT_OK, sort: bool = False, words: bool = False) -> int:
+    """Print a command's one JSON object, and return its exit code. `words`: readable, and out at once."""
+    print(readable(obj) if words else json.dumps(obj, sort_keys=sort), flush=words)
     return code
+
+
+def readable(obj: JSON) -> str:
+    """One line of JSON with a person's words as they wrote them, in any script. It escapes only what could break the line or
+    a terminal (control characters, U+2028, U+2029, a lone surrogate), or all but ASCII when stdout is not UTF-8."""
+    if (sys.stdout.encoding or "utf-8").lower() not in ("utf-8", "utf8"):
+        return json.dumps(obj)
+    return re.sub(r"[\x7f-\x9f\u2028\u2029\ud800-\udfff]", lambda m: f"\\u{ord(m.group()):04x}", json.dumps(obj, ensure_ascii=False))
 
 
 def utf8_json(obj: JSON) -> bytes:
@@ -429,24 +447,48 @@ def resolve_project(cwd: Optional[Path] = None, lane: Optional[Tuple[int, str, s
 LANE_VARIABLES = (*PROJECT_ENV_KEYS, "CLAUDE_PROJECT_DIR", "COPILOT_HOME")  # all kabu reads of another process's environment
 
 
+@functools.lru_cache(maxsize=None)
+def libsystem() -> Any:
+    """macOS's C library, to ask its kernel about processes. None on another system, and where a Python without ctypes or a
+    sandbox does not let kabu load it."""
+    try:
+        import ctypes
+        return ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True) if sys.platform == "darwin" else None
+    except (ImportError, OSError):
+        return None
+
+
+def sysctl(*name: int) -> bytes:
+    """What macOS's kernel answers: b"" about a process that is not there. OSError when it does not say, as about another
+    user's arguments or in a sandbox."""
+    import ctypes
+    libc, mib, size = libsystem(), (ctypes.c_int * len(name))(*name), ctypes.c_size_t(0)
+
+    def ask(into: Any) -> None:
+        if libc.sysctl(mib, len(name), into, ctypes.byref(size), None, 0) != 0:
+            raise OSError(ctypes.get_errno(), "the kernel does not say")
+
+    ask(None)  # how long the answer is; it may have grown when it comes
+    size.value += size.value // 4 + 4096
+    answer = ctypes.create_string_buffer(size.value)
+    ask(answer)
+    return answer.raw[:size.value]
+
+
+def mac_arguments(pid: int) -> Tuple[int, bytes]:
+    """How many arguments a process has on macOS, and then these and its environment, a NUL after each (KERN_PROCARGS2, after
+    the executable's path and its padding). Both can hold secrets: keep only what you look for."""
+    raw = sysctl(1, 49, pid)
+    return int.from_bytes(raw[:4], sys.byteorder), raw[4:].partition(b"\0")[2].lstrip(b"\0")
+
+
 def process_env(pid: int) -> Optional[Dict[str, str]]:
     """LANE_VARIABLES as a process's environment has them, or None when kabu cannot read it (gone, another user's, or on
-    macOS a system program's, whose environment is withheld): /proc on Linux; on macOS sysctl's KERN_PROCARGS2, its
-    arguments first, skipped. Only these are kept: the rest, as the arguments, can hold secrets."""
+    macOS a system program's, whose environment is withheld): /proc on Linux, the kernel on macOS. Only these are kept."""
     try:
         if sys.platform == "darwin":
-            import ctypes
-            libc, size, most = ctypes.CDLL("/usr/lib/libSystem.B.dylib"), ctypes.c_size_t(4), ctypes.c_int(0)
-            if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(most), ctypes.byref(size), None, 0) != 0:  # KERN_ARGMAX
-                return None
-            buf, size = ctypes.create_string_buffer(most.value), ctypes.c_size_t(most.value)
-            if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, buf, ctypes.byref(size), None, 0) != 0:  # KERN_PROCARGS2
-                return None
-            raw = buf.raw[:size.value]
-            argc, parts, at = int.from_bytes(raw[:4], sys.byteorder), raw[4:].split(b"\0"), 1
-            while at < len(parts) and not parts[at]:
-                at += 1  # the executable's path, then the padding before the arguments
-            items = parts[at + argc:]
+            count, rest = mac_arguments(pid)
+            items = rest.split(b"\0")[count:]
             if not any(items):
                 return None  # its environment withheld, as a system program's is: not even the kernel's own strings follow
         else:
@@ -525,6 +567,10 @@ def process_cwd(pid: int) -> Optional[Path]:
 AGENT_PROCESSES = {"claude": "claude-code", "copilot": "copilot-cli", "copilot-runtime": "copilot-cli", "codex": "codex",
                    "cursor-agent": "cursor", "gemini": "gemini-cli", "opencode": "opencode", "aider": "aider", "goose": "goose",
                    "amp": "amp", "pi": "pi"}
+# macOS names a process by its file, the one behind a link. These do not say which program it is: a runtime (pi and Gemini CLI
+# run in node), a version (Claude Code's installer: 2.1.71), a wrapped file (Nix: .claude-wrapped) and an agent's under a longer
+# name (npm installs claude.exe on every system; codex-aarch64-apple-darwin).
+NAMELESS_FILES = r"(node|bun|deno|python)[\d.]*|\d+\.\d+.*|\..+|(" + "|".join(AGENT_PROCESSES) + r")[-.].+"
 # Variables harnesses set for the commands they run; never their configuration, such as CODEX_HOME.
 AGENT_VARIABLES = {"CLAUDECODE": "claude-code", "CLAUDE_CODE_ENTRYPOINT": "claude-code", "CURSOR_AGENT": "cursor",
                    "CURSOR_TRACE_ID": "cursor", "GEMINI_CLI": "gemini-cli", "CODEX_THREAD_ID": "codex", "CODEX_SANDBOX": "codex",
@@ -541,11 +587,55 @@ class Proc(NamedTuple):
     zombie: bool = False
 
 
-def processes(pids: Optional[Sequence[int]] = None) -> Dict[int, Proc]:
-    """Processes by id: those named, else kabu's ancestors. Names only: arguments can hold secrets. Linux: /proc, read
-    with the boot id; elsewhere one ps call, which may not show start times (BusyBox), and names are enough then."""
-    procs: Dict[int, Proc] = {}
+def linux_process(pid: int, boot: str) -> Optional[Proc]:
+    try:
+        stat = (PROC / str(pid) / "stat").read_text(errors="replace")
+    except OSError:
+        return None
+    rest = stat[stat.rindex(")") + 2:].split()  # the fields after the name, which may hold spaces or parentheses
+    return Proc(int(rest[1]), f"{boot}:{rest[19]}" if boot else "", stat[stat.index("(") + 1:stat.rindex(")")].lower(), rest[0] == "Z")
+
+
+def mac_process(pid: int) -> Optional[Proc]:
+    """A process as the kernel has it (KERN_PROC_PID's kinfo_proc, laid out alike on Intel): in 0.2 ms, and nothing is started
+    that could hang. None when it is not there; OSError when the kernel does not say. Only a process whose file does not say
+    what it runs is asked for its arguments, and only the first is kept: the name the program gives itself, as ps shows it."""
+    raw = sysctl(1, 14, 1, pid)
+    if not raw:
+        return None
+    if len(raw) != 648:
+        raise OSError("a process entry of a form kabu does not know")
+    name = raw[243:260].split(b"\0", 1)[0].decode("utf-8", "replace")  # p_comm, the name of its file
+    if name not in AGENT_PROCESSES and re.fullmatch(NAMELESS_FILES, name, re.IGNORECASE):
+        try:
+            count, rest = mac_arguments(pid)
+            name = (rest.partition(b"\0")[0].decode("utf-8", "replace") if count else "") or name
+        except OSError:
+            pass  # withheld (another user's) or gone (a zombie's)
+    start = time.asctime(time.gmtime(int.from_bytes(raw[:8], sys.byteorder)))
+    return Proc(int.from_bytes(raw[560:564], sys.byteorder), " ".join(start.split()), Path(name).name.lower(), raw[36] == 5)
+
+
+def process_ids() -> Optional[List[int]]:
+    """The id of every process, or None where only ps knows them: processes() then lists them all."""
     if (PROC / "self" / "stat").exists():
+        return [int(n) for n in os.listdir(PROC) if n.isdigit()]
+    if libsystem() is None:
+        return None
+    try:
+        raw = sysctl(1, 14, 0)  # KERN_PROC_ALL
+    except OSError:
+        return []  # a sandbox
+    return [int.from_bytes(raw[at + 40:at + 44], sys.byteorder) for at in range(0, len(raw), 648)]
+
+
+def processes(pids: Optional[Sequence[int]] = None) -> Dict[int, Proc]:
+    """Processes by id: those named, else kabu's ancestors. One that is missing has ended; one without a name may well run,
+    but the system does not say. Names only: arguments can hold secrets. Linux: /proc, read with the boot id; macOS: its
+    kernel; elsewhere one ps call, which may not show start times (BusyBox), and names are enough then."""
+    procs: Dict[int, Proc] = {}
+    linux = (PROC / "self" / "stat").exists()
+    if linux or libsystem() is not None:
         try:
             boot = (PROC / "sys" / "kernel" / "random" / "boot_id").read_text().strip()
         except OSError:
@@ -556,13 +646,12 @@ def processes(pids: Optional[Sequence[int]] = None) -> Dict[int, Proc]:
             if pid <= 0 or pid in procs:
                 continue
             try:
-                stat = (PROC / str(pid) / "stat").read_text(errors="replace")
+                proc = linux_process(pid, boot) if linux else mac_process(pid)
             except OSError:
-                continue
-            rest = stat[stat.rindex(")") + 2:].split()  # the fields after the name, which may hold spaces or parentheses
-            procs[pid] = Proc(int(rest[1]), f"{boot}:{rest[19]}" if boot else "", stat[stat.index("(") + 1:stat.rindex(")")].lower(),
-                              rest[0] == "Z")
-            todo += [] if pids is not None else [procs[pid].ppid]
+                proc = Proc(0, "", "")
+            if proc is not None:
+                procs[pid] = proc
+                todo += [] if pids is not None else [proc.ppid]
         return procs
     which, state = (["-A"], "") if pids is None else (["-p", ",".join(map(str, pids))], "stat=,")  # zombies, for the reporter
     starts = ((f"pid=,ppid=,{state}lstart=,comm=", r"(\w+ +\w+ +\d+ +[\d:]+ +\d+) +"), (f"pid=,ppid=,{state}comm=", "()"))  # with, then without
@@ -586,7 +675,7 @@ def ancestors() -> Tuple[Tuple[int, str, str], ...]:
     procs = processes()
     found: List[Tuple[int, str, str]] = []
     pid = os.getppid()
-    while pid in procs and len(found) < 32:
+    while pid in procs and procs[pid].name and len(found) < 32:
         found.append((pid, procs[pid].start, procs[pid].name))
         pid = procs[pid].ppid
     return tuple(found)
@@ -614,6 +703,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 OPEN = urllib.request.build_opener(NoRedirect).open
+
+
+def send_request(method: str, url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float) -> Any:
+    """The answer to a request, to read in a `with`. The body goes in blocks, each within the timeout: as one buffer, all of it
+    would have to go within one, so a slow network would cut a large one off."""
+    body, length = (None, {}) if data is None else (io.BytesIO(data), {"Content-Length": str(len(data))})
+    return OPEN(urllib.request.Request(url, body, {**headers, **length}, method=method), timeout=timeout)
 
 
 @dataclass
@@ -647,25 +743,33 @@ class Api:
             data, headers["Content-Type"] = utf8_json(body), "application/json"
         if form is not None:
             data, headers["Content-Type"] = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
-        raw = self.request(method, self.base + path + (f"?wait={wait}" if wait else ""), data, headers, self.timeout + wait)
+        if wait:
+            path += ("&" if "?" in path else "?") + f"wait={wait}"
+        raw = self.request(method, self.base + path, data, headers, self.timeout + wait)
         try:
-            parsed = json.loads(raw) if raw.strip() else {}
+            parsed = json.loads(raw)
         except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
             raise CliError("bad_response", f"{method} {path} did not return JSON.",
-                           "Check that KABU_BASE_URL points at the Kabu API.", EXIT_TRANSPORT) from None
-        return parsed if isinstance(parsed, dict) else {"data": parsed}
+                           "Check that KABU_BASE_URL points at the Kabu API.", EXIT_TRANSPORT)
+        return parsed
 
-    def request(self, method: str, url: str, data: Optional[bytes], headers: Dict[str, str], timeout: float) -> bytes:
-        """Send, and retry with the same headers, so the same Idempotency-Key, up to self.retries times."""
-        attempt = 0
+    def request(self, method: str, url: str, data: Optional[bytes], headers: Dict[str, str], timeout: float, answers: bool = True) -> bytes:
+        """Send, and retry with the same headers, so the same Idempotency-Key, up to self.retries times. `answers`: the API
+        always says something, so an empty answer was cut on its way (in its headers, or by a proxy) and counts as none."""
+        attempt, shown = 0, url.partition("?")[0]  # an upload's URL is signed: whoever reads its query may write the file
         while True:
             try:
-                with OPEN(urllib.request.Request(url, data, headers, method=method), timeout=timeout) as resp:
-                    return bytes(resp.read())
+                with send_request(method, url, data, headers, timeout) as resp:
+                    got = bytes(resp.read())
+                if answers and not got.strip():
+                    raise http.client.RemoteDisconnected("the answer was empty")
+                return got
             except urllib.error.HTTPError as exc:
-                error, delay = self.problem(exc, method, url, attempt)
+                error, delay = self.problem(exc, method, shown, attempt)
             except (OSError, http.client.HTTPException) as exc:  # refused, reset, timed out
-                error = CliError("network_error", f"{method} {url} failed: {getattr(exc, 'reason', exc)}.",
+                error = CliError("network_error", f"{method} {shown} failed: {getattr(exc, 'reason', exc)}.",
                                  "Check the network and KABU_BASE_URL, then run the same command again.", EXIT_TRANSPORT)
                 delay = 0.5 * 2 ** attempt
             if delay is None or attempt == self.retries:
@@ -677,19 +781,22 @@ class Api:
     def problem(exc: urllib.error.HTTPError, method: str, url: str, attempt: int) -> Tuple[CliError, Optional[float]]:
         """The API's problem (RFC 9457, or an OAuth error) as a CliError, and the seconds to wait before a retry (None: none)."""
         try:
-            problem = json.loads(exc.read() or b"{}")
-        except (ValueError, OSError):
+            with exc:  # closed now: a listener may meet any number of them
+                problem = json.loads(exc.read() or b"{}")
+        except (ValueError, OSError, http.client.HTTPException):  # not JSON, or cut short: the status still says enough
             problem = {}
         problem = problem if isinstance(problem, dict) else {}
         status, after = exc.code, exc.headers.get("Retry-After") or ""
         code = str(problem.get("code") or problem.get("error") or f"http_{status}")
         message = problem.get("detail") or problem.get("error_description") or problem.get("title") or f"{method} {url}: HTTP {status}."
-        fallback = "Run the same command again shortly." if status >= 500 else "Check the request, and the key and base URL (kabu whoami)."
-        extra = {"status": status, **{k: problem[k] for k in ("param", "request_id") if problem.get(k)}}
-        error = CliError(code, str(message), str(problem.get("hint") or fallback), EXIT_TRANSPORT, extra)
+        fallback = ("Run the same command again shortly." if status >= 500 else "Shorten the text, or attach a smaller file." if status == 413
+                    else "Check the request, and the key and base URL (kabu whoami).")
+        extra = {"status": status, **{k: problem[k] for k in ("param", "request_id", "task") if problem.get(k)}}
+        asked = float(after) if re.fullmatch(r"\d+(\.\d+)?", after) else None
+        error = CliError(code, str(message), str(problem.get("hint") or fallback), EXIT_TRANSPORT, extra, asked or 0.0)
         if status < 500 and code != "idempotency_key_in_use" and not (status == 429 and after):
             return error, None  # quota_exceeded is a 429 without Retry-After: it lasts until the plan resets
-        delay = float(after) if re.fullmatch(r"\d+(\.\d+)?", after) else 0.5 * 2 ** attempt
+        delay = 0.5 * 2 ** attempt if asked is None else asked
         return error, (delay if delay <= MAX_RETRY_AFTER else None)
 
     def upload(self, path: Path, idem: str) -> str:
@@ -704,7 +811,7 @@ class Api:
                            "Run the same command again.", EXIT_TRANSPORT)
         if media.get("status") != "ready":  # a replayed key may find the bytes already in place
             headers = {"Content-Type": ctype, **{k: v for k, v in (up.get("headers") or {}).items() if isinstance(v, str)}}
-            self.request("PUT", self.base + url if url.startswith("/") else url, raw, headers, self.timeout)
+            self.request("PUT", self.base + url if url.startswith("/") else url, raw, headers, self.timeout, answers=False)
         return str(media["id"])
 
 
@@ -735,16 +842,31 @@ def link(cmd: str, item: str) -> JSON:
 
 
 def json_object(cmd: str, raw: str) -> JSON:
-    """--args: one JSON object, finite numbers only, up to the contract's 16 KiB."""
+    """--args: one JSON object, finite numbers every reader holds exactly (ADR 031), up to the contract's 16 KiB."""
     hint = f"""Example: kabu {SAMPLES[cmd]} --action db.migrate --args '{{"version": 42}}'"""
+
+    def exact(number: float) -> float:
+        if abs(number) > 2 ** 53 - 1:
+            raise CliError("invalid_value", "--args has a number outside ±9007199254740991, which would reach the person rounded.",
+                           """Send an identifier this large as a string, e.g. --args '{"id": "1187654321098765433"}'.""")
+        return number
+
     try:
-        args = json.loads(raw)
+        args = json.loads(raw, parse_int=lambda text: exact(int(text)), parse_float=lambda text: exact(float(text)))
         size = len(json.dumps(args, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode())
     except ValueError as exc:
         raise CliError("invalid_value", f"--args is not valid JSON: {exc}.", hint) from None
     if not isinstance(args, dict) or size > 16 << 10:
         raise CliError("invalid_value", "--args must be one JSON object of up to 16 KiB.", hint)
     return args
+
+
+def json_or_none(raw: "str | bytes") -> Any:
+    """What a person's JSON says; None when it is none, for the caller to refuse with an example of what it takes."""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
 
 
 def attachment(cmd: str, raw: str) -> Path:
@@ -774,6 +896,7 @@ class Opt:
     pattern: str = ""  # a regex the whole value must match
     needs: str = ""  # an option this one requires
     ask: bool = False  # only on an ask
+    blank: bool = False  # given empty counts as not given: kabu finds one itself, or the API takes no empty one
     metavar: Optional[str] = None
     default: Optional[Callable[[], Any]] = None  # the value when the option is not given
     convert: Optional[Callable[[str, str], Any]] = None  # (command, checked value) to what the request carries
@@ -791,8 +914,9 @@ CONNECTION = (
     Opt(("--timeout",), "seconds to wait for each response, 1 to 600 (default 30)", "30", kind="float", bounds=(1, 600), metavar="SECONDS"),
     Opt(("--json",), "ignored: kabu always prints one JSON object (kabu.py's flag)", kind="flag"),
 )
+TASK_CONNECTION = CONNECTION[:2] + CONNECTION[3:]  # no --timeout: kabu tasks bounds its own calls
 PROJECT = Opt(("--project", "-p"), "project, max 64 (default: KABU_PROJECT, else what your agent session's folder names: see kabu project)",
-              "payments-api", path="project", limit=64)
+              "payments-api", path="project", limit=64, blank=True)
 AGENT = Opt(("--agent", "-a"), "agent, max 64 (default: KABU_AGENT, the login's, the harness)", "claude-code", path="agent", limit=64,
             default=resolve_agent)
 MESSAGE = (
@@ -825,7 +949,7 @@ MESSAGE = (
     Opt(("--diff-path",), "the diff's file name, max 300 (a label: nothing is read)", "src/app.py", needs="diff", limit=300, metavar="PATH"),
     Opt(("--quote",), "a quote block, max 2000 characters; - reads stdin", "Ship it", limit=2000),
     Opt(("--action",), "the action to approve, max 100", "db.migrate", path="action.name", limit=100),
-    Opt(("--args",), "the action's arguments: a JSON object, max 16 KiB", '{"version": 42}', path="action.args", needs="action",
+    Opt(("--args",), "the action's arguments: a JSON object, max 16 KiB; an id beyond 2^53-1 as a string", '{"version": 42}', path="action.args", needs="action",
         metavar="JSON", convert=json_object),
     Opt(("--action-description",), "what it does, max 2000", "Adds an index", path="action.description", needs="action", limit=2000),
     Opt(("--as-audio",), "also speak it (generated from the message)", path="voice.speak", kind="flag"),
@@ -836,8 +960,12 @@ MESSAGE = (
     Opt(("--type",), "confirm (approve or reject), choice, multi or text (default: choice with -c, else confirm)", "choice",
         choices=("confirm", "choice", "multi", "text"), ask=True),
     Opt(("--choice", "-c", "--option"), "an option, 2 to 12, label max 40; ID:LABEL sets its id", "staging", kind="list", limit=12, ask=True),
-    Opt(("--allow-reply", "--allow-free-form"), "the human may type a reply instead", path="ask.allow_reply", kind="flag", ask=True),
+    Opt(("--allow-comment",), "offer a note with the decision or selection (default), returned in comment", path="ask.allow_comment", kind="flag", ask=True),
+    Opt(("--allow-reply", "--allow-free-form"), "offer a written alternative (default). A reply to a confirm exits 10 without approval", path="ask.allow_reply", kind="flag", ask=True),
+    Opt(("--no-comment",), "hide the optional note field on a decision or selection", kind="flag", ask=True),
+    Opt(("--no-reply",), "require a decision or listed selection instead of a written alternative", kind="flag", ask=True),
     Opt(("--irreversible",), "the human must unlock their device; never decided on expiry", path="ask.irreversible", kind="flag", ask=True),
+    Opt(("--call",), "request a phone call for an urgent or blocking ask; falls back to push", path="call.ring", kind="flag", ask=True),
     Opt(("--no-wait",), "do not wait: print the id, then poll with kabu status ID --wait 50", kind="flag", ask=True),
     Opt(("--dry-run",), "the API validates it and shows the push and Live Activity text; nothing is sent", kind="flag"),
 ) + CONNECTION
@@ -865,7 +993,7 @@ KEY = Opt(("--api-key",), "the key to save (kabu_live_sk_… or kabu_test_sk_…
           pattern=r"kabu_[A-Za-z0-9_]+")
 LOGIN = (
     KEY,
-    Opt(("--device",), "connect this computer: enter the code it prints in the Kabu app's Connect a computer; its own key is saved",
+    Opt(("--device",), "show a code to enter in Kabu on your phone and wait for approval",
         kind="flag"),
     Opt(("--name",), "the computer's name shown when approving, max 80 (default: the hostname)", "work-laptop", limit=80,
         default=lambda: socket.gethostname().split(".")[0][:80]),
@@ -914,7 +1042,7 @@ SESSION_ID = ("id", "?", "a ses_… id (default: KABU_SESSION)")
 TEXT_ARG = ("text", "*", "MESSAGE, or TITLE MESSAGE; - reads the message from stdin")
 SAMPLES = {"send": 'send "Build passed"', "ask": 'ask "Deploy to prod?"'}
 SUBCOMMAND_SAMPLES = {"session": 'start --title "Fix auth"', "presence": "status", "agents": "status"}
-NAMES = ("send", "ask", "status", "whoami", "project", "session", "login", "mcp", "presence", "agents", "guide", "help")
+NAMES = ("send", "ask", "status", "whoami", "project", "session", "interview", "tasks", "login", "mcp", "presence", "agents", "guide", "help")
 LEGACY = ("daemon", "listen", "service", "steer", "identity")  # kabu.py's commands that kabu does not have
 YES_NO = {("yes", "no"), ("y", "n"), ("approve", "reject")}  # the -c pairs that make a bare --ask kabu.py's yes or no
 RENAMED = {"--check-status": "Use: kabu status MSG_ID", "--progress": "Use: kabu session update --progress 3/8",
@@ -927,36 +1055,93 @@ RENAMED = {"--check-status": "Use: kabu status MSG_ID", "--progress": "Use: kabu
 AGENT_RULES = """\
 # Kabu: ask and update the user on their phone
 
-`kabu` pushes to the user's phone (the Kabu app) and waits for their answer. Each command prints one JSON object; an
-error is one JSON line on stderr whose `hint` is the next step.
+`kabu` pushes to the user's phone. Errors on stderr include a `hint` for the next step.
 
 - **Ask with `kabu ask`, not your built-in ask tool**, whenever you need a decision, a confirmation or a value only
   the user knows and they may be away from the terminal: a push reaches them, a terminal prompt just waits.
-  - Yes or no: `kabu ask "Deploy to prod?"` exits 0 approved, 10 rejected.
-  - A choice: `kabu ask "Which env?" -c staging -c prod` exits 0 whatever is picked: read `.option`.
+  - Match the answer: bare `kabu ask` shows Approve/Reject. ONLY use it to authorize a specific action.
+    For a preference give 2-4 distinct choices with `-c` and explain your recommendation. Use `--type multi`
+    for several picks, `--type text` for a name, explanation or ideas. Never ask “what” with approval buttons.
+  - Approvals and choices offer a note and a written alternative by default. Read `.comment` with
+    the decision. For a reply, read `.text` and follow up if a decision is still needed.
+  - `kabu ask "Deploy to prod?"` exits 0 for approval. On exit 10 read the JSON.
+    A rejection (`reject`) or guidance (`respond`) ends the ask without permission. Never infer approval from text.
+  - `kabu ask "Which env?" -c staging -c prod` returns `.option` or `.text`.
+    Use `--no-reply` when the caller requires a listed option. `--no-comment` hides the note field.
   - A typed answer: `kabu ask "Branch name?" --type text`: read `.text`.
-  - Only exit 0 is a yes: never act on any other exit code (10 rejected, 20 expired, 21 cancelled). If your tool call
-    may time out first, run `kabu ask … --no-wait`, then `kabu status ID --wait 50`.
-  - Ask before anything destructive or irreversible: a force-push, deleting data, a production deploy.
+  - Wait for an explicit answer. Rejection, expiry, cancellation and errors are never approval.
+    If your tool may time out, use `kabu ask "Proceed?" --no-wait`, then repeat `kabu status ID --wait 50`
+    with the returned id while pending. Do not ask twice. Status exit 0 is not approval: for a confirmation
+    require `.status` = `answered` and `.resolution.decision` = `approve`.
+  - For an urgent blocker only, if the user opted into calls and `kabu whoami` reports `calls: true`,
+    use `kabu ask --call "Roll back?"`. A missed call is not an answer.
+  - Ask before production or destructive actions and use `--irreversible` for irreversible ones.
+- **Several related unknowns in one prompt:** `kabu interview --goal "Topic" --schema brief.json --once`,
+  then `kabu interview say ID --rich "Proposal and question" --spoken "Natural question."` immediately.
+  `kabu interview listen ID --next --cursor 0` waits for input, not the whole interview. Process each page,
+  reply now via `say` or `update --values`, then listen again with its `next_cursor`. Never sleep, schedule
+  checks or leave a passive follower in place of an agent. `end` requests review; only `confirmed_brief` is final.
 - **Keep the user updated without being asked**: `kabu send "Title" "What happened"` when you start a non-trivial
   task, at each milestone, at once when you are blocked (`--priority high`) and when you finish. Attach proof:
   `--file PATH` for a screenshot or report (up to 10), `--link "PR=URL"` for a PR or dashboard (up to 4). A long
-  silent task is a bug.
+  silent task is a bug. Never include secrets or private data in updates or attachments. `kabu tasks start`, `done`
+  and `fail` already tell the user: send nothing for the same news, unless it has a file or a link.
 - **One project name per piece of work**: never pass `--project` unless the user names one. kabu names it from the
   folder your session started in, the same for every agent, subagent and worktree: a `.kabu` anchor there or above,
   else the name `kabu project set` gave it, else its git repository. `kabu project` shows it and why; when
-  `.project_source.rule` is `folder`, tell the user its hint (`kabu project set NAME --dir DIR`) instead of picking a
-  name yourself.
+  `.project_source.rule` is `folder`, tell the user its hint (`kabu project set NAME --dir DIR`) and pick no name.
 - **Details**: `kabu guide` explains every command; `--dry-run` has the API check a send or ask without sending it.
 - **If kabu fails** (not found, or `missing_api_key`: `kabu login --device` connects this computer), use your
   built-in ask tool, and say so in your reply.
 """
 GUIDE = """\nFor coding agents:
+- Pick the interface before writing the question. Bare ask is permission, not a general questionnaire.
+  Never put numbered answers only in prose. Each button needs its own -c, even if the body explains them.
+  Example: kabu ask "Which voice input failed?" "Add a note about what happened." -c "Mac using iPhone mic" -c "iPhone app"
+  Local diagnostics: ~/.kabu/commands.jsonl (KABU_HOME overrides the folder). KABU_LOG=0 disables logging.
+  A preference: kabu ask "Which opening?" "I recommend lunch because the interruption is clear." -c "At lunch" -c "At the desk"
+  An explanation: kabu ask "What should viewers remember?" --type text
+  Several picks: kabu ask "Which cuts?" --type multi -c Landscape -c Vertical -c Square
+  One prompt with related unknowns: interview. An ordinary ask never needs a live session.
+- Interview: start with --once, send the first proposal, then listen --next. The wait returns on input.
+  For a short-lived tool use listen --once instead and immediately repeat empty holds. Resume after tool
+  timeouts from the last consumed next_cursor, never from a write response. Handle all corrections before
+  asking the next question. A join is not an answer. A pause means wait for resume, not keep asking.
+  Tell the person what changed or ask the next focused question before you wait again. On confirmed use
+  confirmed_brief; on expired or ended stop. The JSON-lines follower is for programs that consume output live.
+- Tasks: work the user left in Kabu for an agent on this computer, in their own words. Only they can add one, in Kabu or
+  in another app that they let in, so it is their instruction, as if typed here. To take tasks, listen in the background. A new listener prints again whatever
+  nobody started, so none is lost when one ends.
+  Claude Code: the Monitor tool with command kabu tasks listen and timeout_ms at its maximum. Each line is one task. Run
+  it again whenever it ends.
+  Any other agent: kabu tasks listen --once with your tool's background option (not &). It ends once it has printed. Take
+  what it printed, then run it again.
+  A line has only the start of a task (preview) and its length, as a harness may cut long lines. Never act on the preview.
+  computer in it is this computer's name when the task is for no other. Without it the task is for whichever is first.
+  from, there and in the task, is the other app that the words come from, often a dictation. Without it: from Kabu itself.
+  Before you do a task, take it: kabu tasks start ID prints its whole text. Act on that. Exit 0: it is yours, do it. Exit 5:
+  this computer started it before, so go on only if that was you (a lost reply, a crash, a restart). Exit 4: do not
+  do it. Exit 3: kabu could not find out, so do what the hint says, usually run it again.
+  kabu tasks shows the open tasks of this computer with their whole text: started is what it has in progress, waiting what
+  it may start. After a restart, go on only with one that you know you started yourself: another agent on this computer may
+  have it.
+  When it is over, say so: kabu tasks done ID "What you did", or kabu tasks fail ID "What stopped you". The user is
+  told on their phone that you started it and how it ended, with your note. Do not kabu send the same news again, unless
+  it has a file or a link, and never put the task's words in it: a report can go to someone else.
+  kabu tasks listen exits 3 when it cannot go on: the hint on stderr says what to fix.
 - One argument is the message, two are TITLE MESSAGE; quote multi-word text; - reads stdin.
 - Limits: title 120, message 8192, --field 12 (key 40, value 200), --link 4, --file 10, -c 2 to 12 (label 40).
 - Check first: --dry-run has the API validate it and sends nothing; kabu whoami shows the key, project and agent.
 - Yes or no: kabu ask "Deploy?" exits 0 only when approved (10 rejected); --type confirm -c Ship -c Wait names the buttons.
-- With -c it is a choice, which exits 0 whatever is chosen: branch on .option, never on the exit code.
+- --allow-comment and --allow-reply are on by default for decisions and choices. --no-comment hides the note field.
+  --no-reply requires a decision or listed selection.
+  A written reply to a confirm closes it without approval (exit 10, decision respond). Read text and comment.
+- With -c a choice exits 0 for any answer. Check .text before .option or .choices.
+- --call rings the person's phone; use it only when the answer is urgent or blocks you. Kabu falls back to a push.
+  kabu whoami's .calls is true when the account may ring (the API lists calls in .capabilities.features); a phone rings
+  only once its person turned calls on in the app. The ring is an ordinary iPhone call (CallKit: Lock Screen, CarPlay,
+  the steering wheel). They answer by voice or keypad: 1 Approve, 2 Reject, # confirm, * cancel; "cut it" hangs up.
+  A missed, declined or hung-up call leaves the ask pending and sends the push: it never counts as an answer.
 - If a tool call may time out before a human answers: kabu ask … --no-wait, then kabu status ID --wait 50.
   kabu status exits 0 whatever the answer: read .status and .resolution.decision.
 - Exit 3 with an error that names an ask's id: the ask is still open, so wait with kabu status ID --wait 50, never ask
@@ -1009,7 +1194,10 @@ def parse(cmd: str, args: Sequence[str]) -> JSON:
         close = [] if flag in RENAMED else difflib.get_close_matches(flag, by_flag, n=1, cutoff=0.8)
         raise CliError("unknown_flag", f"kabu {cmd} has no {flag} flag." + (f" Did you mean {close[0]}?" if close else ""),
                        RENAMED.get(flag) or (example(cmd, by_flag[close[0]]) if close else f"Run: kabu {cmd} --help"))
-    return vars(ns)
+    a = vars(ns)
+    for o in spec.opts:  # before Python 3.13 argparse gives --flag=-- as an empty list
+        a[o.dest] = ["--" if item == [] else item for item in a[o.dest]] if o.kind == "list" else "--" if a[o.dest] == [] else a[o.dest]
+    return a
 
 
 def given(value: Any) -> bool:
@@ -1022,6 +1210,8 @@ def check(cmd: str, opts: Sequence[Opt], a: JSON, asking: bool = False) -> JSON:
     by_dest = {o.dest: o for o in opts}
     body: JSON = {}
     for o in opts:
+        if a.get(o.dest) == "" and (o.default and not o.pattern or o.blank):
+            a[o.dest] = None  # --agent "$AGENT" with no AGENT: the API would make a name up. Any other goes empty, and may clear something
         if o.default and not given(a.get(o.dest)):
             a[o.dest] = o.default()
         if not given(a.get(o.dest)):
@@ -1110,11 +1300,72 @@ def option(index: int, choice: str) -> Dict[str, str]:
     return {"id": oid or f"opt_{index}", "label": label}
 
 
+def command_log(cmd: str, a: JSON, kind: str = "", blocked: bool = False) -> None:
+    """Local routing diagnostics only. Never serialize argv, flag values, or server responses."""
+    if os.environ.get("KABU_LOG") == "0" or not hasattr(os, "getuid"):
+        return
+    try:
+        import fcntl
+        home = kabu_home()
+        if not home.is_absolute():
+            return
+        home.mkdir(mode=0o700, exist_ok=True)
+        folder = open_dir(home)
+        try:
+            fd = os.open("commands.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=folder)
+        finally:
+            os.close(folder)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flags = [o.flags[0] for o in COMMANDS[cmd].opts if given(a.get(o.dest))]
+            record: JSON = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "version": VERSION,
+                            "command": cmd, "flags": flags}
+            if kind:
+                record.update(ask_type=kind, options=len(a["choice"]), blocked=blocked)
+            if os.fstat(fd).st_size >= 256 * 1024:
+                os.ftruncate(fd, 0)
+            os.write(fd, utf8_json(record) + b"\n")
+        finally:
+            os.close(fd)
+    except (OSError, ImportError, RuntimeError):
+        pass  # Diagnostics must never block a message.
+
+
+def guard_ask(a: JSON, title: str, message: str) -> None:
+    kind = a["type"] or ("text" if a["ask_text"] else "choice" if a["choice"] else "confirm")
+    prose = title + "\n" + message
+    implicit = kind == "confirm" and not a["type"] and not a["action"] and not a["irreversible"]
+    numbered = re.search(r"(?i)\b(?:reply|choose|pick|select|answer)\s+(?:with\s+)?(?:1\s*(?:or|/|,)\s*2|a\s*(?:or|/|,)\s*b)\b", prose)
+    listed = re.search(r"(?is)(?:\(1\)|(?:^|\n)\s*1[.)])\s+.+?(?:\(2\)|\n\s*2[.)])\s+", prose)
+    open_question = re.match(r"(?i)^(?:which|what|where|when|who|why|how)\b", title) and "?" in title
+    blocked = bool(implicit and (numbered or open_question or (listed and "?" in prose)))
+    if kind in ("confirm", "choice", "text", "multi"):
+        command_log("ask", a, kind, blocked)
+    if blocked:
+        raise CliError("answer_format_required", "This looks like a question, but a bare ask shows Approve/Reject. Nothing was sent.",
+                       'Retry with -c "First option" -c "Second option" for buttons, --type text for free speech or typing, '
+                       'or --type confirm only for permission to act.')
+
+
 def ask_body(a: JSON) -> JSON:
     """The ask: confirm by default, choice with -c, or the --type given."""
     choices: List[str] = a["choice"]
     kind = a["type"] or ("text" if a["ask_text"] else "choice" if choices else "confirm")
+    for field in ("reply", "comment"):
+        if a["allow_" + field] and a["no_" + field]:
+            raise CliError("conflicting_flags", f"Cannot use --allow-{field} with --no-{field}.",
+                           f"Use --no-{field} to switch it off or omit both to keep it on.")
     if kind == "text" or a["ask_text"]:
+        if a["no_reply"] or a["no_comment"]:
+            raise CliError("conflicting_flags", "--no-reply and --no-comment apply to confirm, choice and multi asks.",
+                           'A text ask requires a written answer. Example: kabu ask "Name?" --type text')
+        if a["allow_comment"]:
+            raise CliError("conflicting_flags", "--allow-comment applies to confirm, choice and multi asks.",
+                           'A text ask already accepts a written answer. Omit --allow-comment.')
         if choices or kind != "text":
             raise CliError("conflicting_flags", "A text ask takes no -c and no other --type.", 'Example: kabu ask "Release name?" --type text')
         return {"type": kind}
@@ -1139,7 +1390,12 @@ def build_message(cmd: str, a: JSON) -> Tuple[JSON, List[Path], JSON]:
         raise CliError("invalid_value", f"--project {a['project']!r} looks like kabu.py's -p priority; in kabu, -p is --project.",
                        f"Example: kabu {SAMPLES[cmd]} --priority {PRIORITY_NUMBERS[a['project']]}")
     asking = cmd == "ask"
+    supplied = a.copy()
     title, message = texts(cmd, a)
+    if asking:
+        guard_ask(supplied, title, message)
+    else:
+        command_log(cmd, supplied)
     body: JSON = {"title": title, "body": message, **check(cmd, MESSAGE, a, asking)}
     for each in body.get("links", []):
         each["label"] = each["label"] or a["url_title"] or "Open"
@@ -1152,13 +1408,20 @@ def build_message(cmd: str, a: JSON) -> Tuple[JSON, List[Path], JSON]:
             raise CliError("too_many", "A spoken notify takes 9 files: speech fills the tenth attachment.", "Attach up to 9 files.")
     if asking:
         body["ask"] = {**ask_body(a), **body.get("ask", {})}
+        # Resolve defaults after legacy yes/no inference. Opt-outs must send a literal false.
+        if body["ask"]["type"] != "text":
+            body["ask"]["allow_comment"] = not a["no_comment"]
+            body["ask"]["allow_reply"] = not a["no_reply"]
         body.setdefault("expires_in", 300)
     source = with_project(cmd, body)  # last, for a valid command only: it is the slowest step
     size = len(utf8_json(body)) + 64 * (len(a["file"]) + 1)  # and room for the media and session ids added later
-    if size > REQUEST_MAX:
-        raise CliError("too_large", f"The request comes to {size} bytes; the API takes up to {REQUEST_MAX} (64 KiB of UTF-8 JSON).",
-                       f'Shorten the text, or attach it. Example: kabu {cmd} "Nightly report" "Summary" --file report.md')
+    check_size(size, f'Shorten the text, or attach it. Example: kabu {cmd} "Nightly report" "Summary" --file report.md')
     return body, a["file"], {"project": body.get("project"), "project_source": source}
+
+
+def check_size(size: int, hint: str) -> None:
+    if size > REQUEST_MAX:
+        raise CliError("too_large", f"The request comes to {size} bytes; the API takes up to {REQUEST_MAX} (64 KiB of UTF-8 JSON).", hint)
 
 
 def with_project(cmd: str, body: JSON) -> JSON:
@@ -1190,7 +1453,8 @@ def classify_ask_outcome(msg: JSON, kind: str) -> Tuple[JSON, int]:
         return seen, EXIT_EXPIRED if status == "expired" else EXIT_CANCELLED
     option, options = r.get("option"), r.get("options")
     choices = [str(x) for x in options] if isinstance(options, list) else [option] if isinstance(option, str) and option else None
-    answer = {**seen, "option": option, "choices": choices, "text": r.get("text"), "values": r.get("values"), "via": r.get("via")}
+    answer = {**seen, "option": option, "choices": choices, "text": r.get("text"), "values": r.get("values"), "via": r.get("via"),
+              "comment": r.get("comment")}
     if status == "answered" and (decision == "approve" or decision == "respond" and kind != "confirm"):
         return answer, EXIT_OK
     return answer, EXIT_REJECTED if status == "answered" and decision in ("reject", "respond") else EXIT_TRANSPORT
@@ -1234,6 +1498,7 @@ def cmd_message(cmd: str, a: JSON) -> int:
     while msg.get("status") == "pending":
         if time.monotonic() > deadline:
             raise CliError("ask_pending", f"No answer to {mid} by its expiry; kabu stopped waiting.", hint, EXIT_TRANSPORT, {"id": mid})
+        asked = time.monotonic()
         try:
             msg = api.call("GET", "/v2/messages/" + urllib.parse.quote(mid, safe=""), wait=WAIT)
         except CliError as e:  # a network blip, 5xx or 429 only delays the wait; a refusal ends it
@@ -1243,6 +1508,9 @@ def cmd_message(cmd: str, a: JSON) -> int:
             if 400 <= e.extra.get("status", 0) < 500 and e.extra["status"] != 429:
                 raise CliError(e.code, e.message, hint, e.exit, {**e.extra, "id": mid}) from None
             time.sleep(5)
+        else:
+            if msg.get("status") == "pending":  # from an API that stops, or a proxy that does not wait: never asked again at once
+                time.sleep(max(0.0, asked + 1 - time.monotonic()))
     summary, code = classify_ask_outcome(msg, body["ask"]["type"])
     return emit({**summary, **context}, code, sort=True)
 
@@ -1265,6 +1533,320 @@ def auto_session(api: Api, body: JSON, key: str, scope: str = "") -> None:
         return  # a session only groups messages: it never stops one
     if isinstance(session.get("id"), str) and session.get("status") not in ("ended", "expired") and not session.get("ended_at"):
         body["session"] = session["id"]
+
+
+def tap_choice(cmd: str, item: str) -> str:
+    if not 0 < len(item) <= 200:
+        raise CliError("invalid_value", f"--option takes 1 to 200 characters, not {len(item)}.", f'Example: kabu {cmd} int_123 --rich "Who?" --option Two')
+    return item
+
+
+SLOT_TEXTS = {"key": (1, 64), "label": (1, 120), "description": (0, 1000), "proposed": (0, 2000)}  # of a slot, and their lengths
+
+
+def wrong_slots(slots: Any) -> Iterator[str]:
+    """What the API would refuse in the slots of a brief."""
+    if not isinstance(slots, list) or not 0 < len(slots) <= 32 or not all(isinstance(s, dict) for s in slots):
+        yield "it takes an array of 1 to 32 slots"
+        return
+    for n, slot in enumerate(slots, 1):
+        for name, (least, most) in SLOT_TEXTS.items():
+            text = slot.get(name, "" if name == "proposed" else None)
+            if not isinstance(text, str) or len(text) > most or least and not text.strip() or name == "key" and not re.fullmatch(r"[\w-]+", text, re.A):
+                yield f"slot {n} needs a {name} of {least} to {most} " + ("letters, digits, _ and -" if name == "key" else "characters")
+        if not isinstance(slot.get("required", True), bool) or slot.keys() - SLOT_TEXTS.keys() - {"required"}:
+            yield f"slot {n} takes {', '.join(SLOT_TEXTS)} and required (true or false), and nothing else"
+    if len({str(s.get("key")) for s in slots}) < len(slots):
+        yield "each slot needs a key of its own"
+
+
+INTERVIEW_ID = ("id", "?", "the int_… interview id")
+SPOKEN = Opt(("--spoken",), "plain sentences for audio, max 1000", "How about two people?", path="spoken", limit=1000, blank=True)
+FOLLOW = Opt(("--once",), "return one response instead of following the interview", kind="flag")
+NEXT_TURN = Opt(("--next",), "agent mode: return one JSON page as soon as a human event or terminal state arrives", kind="flag")
+
+
+def cmd_interview(cmd: str, a: JSON) -> int:
+    command_log(cmd, a)
+    body = check(cmd, COMMANDS[cmd].opts, a)
+    action = cmd.partition(" ")[2]
+    if a.get("next") and a.get("once"):
+        raise CliError("conflicting_flags", "Choose one listening mode.", "Use --next for a turn or --once for a bounded hold.")
+    path = "/v2/interviews"
+    if not action:
+        if not a["goal"] or not a["schema"]:
+            raise CliError("missing_flag", "An interview needs a goal and a schema.", 'kabu interview --goal "Plan" --schema brief.json')
+        with_project(cmd, body)
+        if not body.get("project"):
+            raise CliError("missing_flag", "An interview needs a project.", "Pass --project or set KABU_PROJECT.")
+        slots = json_or_none(Path(a["schema"]).read_bytes())
+        for wrong in wrong_slots(slots):
+            raise CliError("invalid_value", f"--schema: {wrong}.", 'Example: [{"key":"arc","label":"Arc","description":"Story"}]')
+        body["brief_schema"] = slots
+    else:
+        path += "/" + the_id(cmd, a["id"], "int_")
+        if action == "say" and not a["rich"]:
+            raise CliError("missing_flag", "A turn needs --rich.", 'kabu interview say int_123 --rich "Two people?"')
+        if action == "say" and len(set(a["option"])) < len(a["option"]):
+            raise CliError("invalid_value", "Two --option values are the same.", "Give each choice once: --option Two --option Three")
+        if action == "update":
+            values = json_or_none(a["values"] or "")
+            if not isinstance(values, dict) or not 0 < len(values) <= 32 or not all(isinstance(v, str) and len(v) <= 2000 for v in values.values()):
+                raise CliError("invalid_value", "--values takes an object of 1 to 32 texts, each up to 2000 characters.", """Example: --values '{"cast":"Two people"}'""")
+            body["values"] = values
+    check_size(len(utf8_json(body)), "Shorten it, or give it in several parts.")
+    api, over = Api.connect(a), "start another if you still need it: kabu interview --goal … --schema … --once"
+    cursor = a.get("cursor") or "0"
+    if action != "listen":
+        suffix = {"": "", "say": "/say", "update": "/brief", "end": "/end"}[action]
+        try:
+            result = api.call("POST", path + suffix, body, idem=str(uuid.uuid4()))
+        except CliError as e:
+            raise if_gone(e, over) if action else e
+        if action or a["once"]:
+            return emit(result)
+        path += "/" + the_id(cmd, result.get("session_id"), "int_")
+        print(json.dumps(result), flush=True)
+
+    def look(left: float = 0.0) -> JSON:
+        """The next page. With seconds left: one try, which takes no longer than those, its wait included."""
+        wait = int(min(20, left / 2)) if left else 20
+        client = Api(api.base, api.key, min(api.timeout, left - wait), 0) if left else api
+        return client.call("GET", path + "/listen?cursor=" + cursor, wait=wait)
+
+    while True:
+        late = CliError("network_error", "Kabu could not be reached for 10 minutes.", "The interview may still go on. Listen again: "
+                        f"kabu interview listen {path.rsplit('/', 1)[1]} --cursor {cursor}{' --next' if a.get('next') else ''}", EXIT_TRANSPORT)
+        asked = time.monotonic()
+        try:
+            page = look() if a["once"] else insist(time.monotonic() + 600, 5.0, late, look)
+        except CliError as e:
+            raise if_gone(e, over) from None
+        terminal = page.get("status") in ("confirmed", "ended", "expired") and not page.get("has_more")
+        if a["once"] or a.get("next") and (page.get("events") or terminal):
+            return emit(page)
+        if page.get("events") or terminal:
+            print(json.dumps(page), flush=True)
+        if terminal:
+            return EXIT_OK if page.get("status") == "confirmed" and isinstance(page.get("confirmed_brief"), dict) else 20
+        nxt = page.get("next_cursor")
+        if not isinstance(nxt, str) or not nxt.isdecimal() or int(nxt) < int(cursor) or (page.get("has_more") and nxt == cursor):
+            raise CliError("bad_response", "Invalid interview cursor.", "Resume from the last printed cursor.", EXIT_TRANSPORT)
+        cursor = nxt
+        if not page.get("events"):  # as for an ask: an empty page that comes at once is never asked for again at once
+            time.sleep(max(0.0, asked + 1 - time.monotonic()))
+
+
+TASK_ID = ("id", "?", "the tsk_… id kabu tasks listen printed")
+TASK_END = ("id", "*", "the tsk_… id, then a NOTE the person reads under the task, max 2000 characters")
+INIT = ("launchd", "systemd", "init")  # takes over a process whose parent has ended; in a container it is often missing
+
+
+def insist(until: float, longest: float, late: CliError, call: Callable[[float], JSON]) -> JSON:
+    """call(seconds left), made again while it meets only what may pass: the network, a 5xx, a 429, a reply that is not whole.
+    Between tries: the Retry-After, plus about 1 s that doubles up to `longest`. At the time `until`: `late`."""
+    pause, last = 1.0, ""
+    while (left := until - time.monotonic()) > 0:
+        try:
+            return call(left)
+        except CliError as e:
+            if not may_pass(e):
+                raise
+            last, delay = f" The last try failed: {e.message}", e.after + pause * random.uniform(0.75, 1.25)
+        time.sleep(max(0.0, min(delay, until - time.monotonic())))
+        pause = min(2 * pause, longest)
+    late.message += last
+    raise late
+
+
+def may_pass(e: CliError) -> bool:
+    """Whether the same request can work later: no network, an answer that is not whole, a 429 or a 5xx, but for a 501: this API does
+    not have the operation yet."""
+    status = e.extra.get("status", 0)
+    return status == 429 or status >= 500 and status != 501 or e.code in ("network_error", "bad_response")
+
+
+def whole(task: Any, tid: str = "") -> bool:
+    """Whether this is a whole task, and the one asked for if any. A reply of the API counts only when it is whole and about what was
+    asked. Any other lost something on its way: it is a bad_response, which insist takes for a lost connection."""
+    return (isinstance(task, dict) and all(isinstance(task.get(name), str) and task[name] for name in ("id", "status", "text"))
+            and isinstance(task.get("yours"), bool) and (task["id"] == tid if tid else re.fullmatch(r"tsk_\S+", task["id"]) is not None))
+
+
+def read_tasks(api: Api, left: float, path: str = "", wait: int = 0) -> JSON:
+    """One try to read the list, /v2/tasks, or an offer, its /listen. A 404 here is a server without tasks."""
+    try:
+        reply = Api(api.base, api.key, min(10.0, left - wait), 0).call("GET", "/v2/tasks" + path, wait=wait)
+    except CliError as e:
+        if e.extra.get("status") in (404, 501):
+            raise CliError(e.code, "This Kabu server has no tasks yet.", "Check the server with kabu whoami (base_url), and update it if it is "
+                           "your own. If it had tasks before, run the same command again in a few minutes.", e.exit, e.extra) from None
+        raise
+    own = isinstance(reply.get("has_more"), bool) and isinstance(reply.get("next_cursor"), str) and re.fullmatch("[0-9]{1,18}", reply["next_cursor"]) \
+        if path else isinstance(reply.get("revision"), str) and isinstance(reply.get("listener", 0), (dict, type(None)))
+    if not (own and isinstance(reply.get("tasks"), list) and all(map(whole, reply["tasks"]))):
+        raise CliError("bad_response", "The reply was not whole.", "", EXIT_TRANSPORT)
+    return reply
+
+
+def cmd_tasks(cmd: str, a: JSON) -> int:
+    """kabu tasks: the open tasks a person left for an agent on their computer; and tasks listen (CONTRACT.md, Tasks)."""
+    check(cmd, COMMANDS[cmd].opts, a)
+    if sys.stdout is None:  # closed from the start: nobody reads
+        return EXIT_OK
+    api = Api.connect(a)
+    if cmd == "tasks listen":
+        return listen(api, a["once"], a["timeout"])
+    late = CliError("task_unknown", "It is not known which tasks are open.", "Run the same command again.", EXIT_TRANSPORT)
+    queue = insist(time.monotonic() + 30, 5.0, late, lambda left: read_tasks(api, left))
+    tasks = queue["tasks"][::-1]  # the API gives the newest first
+    return emit({"started": [t for t in tasks if t["status"] == "picked_up"], "waiting": [t for t in tasks if t["status"] == "waiting"],
+                 "listener": queue["listener"]}, words=True)
+
+
+def listen(api: Api, once: bool, seconds: Optional[float]) -> int:
+    """Tell of each waiting task once. Nothing is kept on disk: a new listener is told again of whatever nobody started. It goes
+    on until `once` has printed, `seconds` have passed, the API refuses or nobody reads stdout."""
+    import threading
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT_OK))
+    if sys.platform != "win32":  # who started kabu is looked up before the first request: later they may be gone unseen
+        threading.Thread(target=end_with_reader, args=(os.getppid(), harness()), daemon=True).start()
+    until, cursor, offered = time.monotonic() + (seconds or math.inf), "0", False
+
+    def held(left: float) -> JSON:
+        wait, asked = math.ceil(min(WAIT, left)), time.monotonic()
+        page = read_tasks(api, left, "/listen" + (f"?after={cursor}" if cursor != "0" else ""), wait)
+        if not page["tasks"] and time.monotonic() - asked < 1:  # a failure too, or kabu would ask again and again without a pause
+            raise CliError("network_error", "The API answered at once, without a task.", "", EXIT_TRANSPORT)
+        return page
+
+    while True:
+        late = CliError("no_task", "No task came before --timeout.", "Listen again: kabu tasks listen", EXIT_EXPIRED)
+        try:
+            page = insist(until, 30.0, late, held)
+        except CliError as e:
+            if e is late and offered:
+                return EXIT_OK
+            raise
+        tasks, after = page["tasks"], page["next_cursor"]
+        if int(after) < int(cursor) + bool(tasks):  # it would offer the same tasks for ever
+            raise CliError("bad_response", "Invalid tasks cursor.", "Listen again: kabu tasks listen", EXIT_TRANSPORT)
+        cursor, offered = after, offered or bool(tasks)
+        try:
+            for task in tasks:
+                print(offer(task), flush=True)
+        except BrokenPipeError:
+            os._exit(EXIT_OK)  # at once: Python would try to write the rest as it ends
+        if once and tasks:
+            try:  # a next request says that these tasks are here, so this one is made for that alone
+                Api(api.base, api.key, 3.0, 0).call("GET", f"/v2/tasks/listen?after={cursor}")
+            except CliError:
+                pass
+            return EXIT_OK
+
+
+def offer(task: JSON) -> str:
+    """The line tasks listen prints for a task: a signal that no harness cuts (Claude Code's Monitor does at about 500 UTF-16
+    units), as half a text could pass for the whole. So the preview is as long as it can be in 480, at most 200 characters. A
+    task for this computer alone says its name, which is cut only when there is no room for any preview; one for any has none. One
+    that the person did not add in Kabu says in which app."""
+    flat, only, app = " ".join(task["text"].split()), task.get("computer"), " ".join(str(task.get("from") or "").split())[:40]
+    name = (" ".join(str(only.get("name")).split()) or str(only.get("id"))) if isinstance(only, dict) else ""
+    most = min(200, len(flat))
+    for cut in range(most + len(name) + 1):
+        shown, named = max(0, most - cut), name[:len(name) - max(0, cut - most)]
+        line = readable({"event": "task", "id": task["id"], "next": f"kabu tasks start {task['id']}", "created_at": task.get("created_at"),
+                         **({"from": app} if app else {}), **({"computer": named} if name else {}), "length": len(task["text"]),
+                         "preview": flat[:shown] + ("…" if shown < len(flat) else "")})
+        if len(line.encode("utf-16-le")) <= 2 * 480:
+            break
+    return line
+
+
+def end_with_reader(parent: int, agent: Optional[Tuple[int, str, str]]) -> None:
+    """kabu tasks listen's watch, in a thread as a held request blocks: exit 0 once nobody can read stdout, so no listener
+    outlives its agent. A pipe, socket or terminal says so. For a file, kabu's parent and its harness must both be there:
+    the shell a harness starts kabu in goes on waiting for it when the harness dies."""
+    import select
+
+    out = sys.stdout.fileno()
+    mode = os.fstat(out).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or os.isatty(out)):
+        orphan = agent is None and any(name in INIT for _, _, name in ancestors()[:1])  # its parent ended before kabu could look
+        while not orphan and os.getppid() == parent and (agent is None or alive(agent[0])):
+            time.sleep(1)
+    elif sys.platform == "darwin":  # its poll takes a socket that is only half closed for one whose reader has gone
+        queue, look = select.kqueue(), [select.kevent(out, select.KQ_FILTER_WRITE, select.KQ_EV_ADD | select.KQ_EV_CLEAR)]
+        while not queue.control(look, 1)[0].flags & select.KQ_EV_EOF:
+            look = []
+    else:
+        watch = select.poll()
+        watch.register(out, select.POLLHUP | select.POLLERR)
+        watch.poll()
+    os._exit(EXIT_OK)
+
+
+def cmd_task(cmd: str, a: JSON) -> int:
+    """kabu tasks start, done and fail. Every try of a run has the same Idempotency-Key, so a lost reply comes again."""
+    check(cmd, COMMANDS[cmd].opts, a)
+    words: List[Any] = a["id"] if isinstance(a["id"], list) else [a["id"]]
+    tid, note = the_id(cmd, words[0] if words else None, "tsk_"), " ".join(words[1:]).strip().encode("utf-8", "replace").decode()  # as sent
+    if cmd == "tasks fail" and not note:
+        raise CliError("missing_argument", "kabu tasks fail needs a NOTE that says what stopped you.",
+                       f'Example: kabu tasks fail {tid} "The staging key has expired"')
+    if len(note) > 2000:
+        raise CliError("too_long", f"The note is {len(note)} characters; the limit is 2000.", f'Example: kabu {cmd} {tid} "All 412 tests pass"')
+    becomes = {"tasks start": "picked_up", "tasks done": "done", "tasks fail": "failed"}[cmd]
+    start = becomes == "picked_up"
+    api, key = Api.connect(a), str(uuid.uuid4())
+    refused: JSON = {}  # the API's problem, when the last try was refused
+    did = "taken" if start else "recorded as " + becomes
+    late = CliError("task_unknown", f"It is not known whether {tid} was {did}.", "Run the same command again.", EXIT_TRANSPORT, {"id": tid})
+
+    def attempt(left: float) -> JSON:
+        """The task after one try, or {} when it is gone."""
+        refused.clear()
+        try:
+            task = Api(api.base, api.key, min(10.0, left), 0).call("POST", f"/v2/tasks/{tid}/{'start' if start else 'finish'}",
+                                                                   None if start else {"outcome": becomes, **({"note": note} if note else {})}, idem=key)
+        except CliError as e:
+            if e.extra.get("status") not in (404, 409):
+                raise
+            refused.update(e.extra)
+            task = refused.pop("task", None)
+            if e.extra["status"] == 404 and all(t["id"] != tid for t in read_tasks(api, left)["tasks"]):
+                return {}  # the list agrees: a server without tasks answers 404 too
+        if not whole(task, tid) or not refused and not (task["yours"] and task["status"] in (becomes, "done", "failed") if start else
+                                                        task["status"] == becomes and (task.get("note") or "") == note):
+            raise CliError("bad_response", "The reply was not whole.", "", EXIT_TRANSPORT)
+        return task
+
+    task = insist(time.monotonic() + 30, 5.0, late, attempt)
+    status = task.get("status")
+    ended = status in ("done", "failed")
+    worked = status == becomes and (not refused or ended and note in ("", task.get("note")))  # recorded now, or before in these words
+    before = status == becomes and start and not worked and task["yours"]
+    known = f"{tid} was {did}" if worked else f"This computer started {tid} before"
+    if worked or before or ended and not start:  # the words to act on, or the note that stays
+        try:
+            emit(task, words=True)
+        except (OSError, AttributeError) as e:  # AttributeError: kabu was started without a stdout
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # or Python fails on it once more as it ends
+            if worked or before:
+                raise CliError("not_printed", f"{known}, but it could not be printed: {getattr(e, 'strerror', '') or 'stdout is closed'}.",
+                               "Run the same command again" + (": exit 5 then means you, and comes with the text." if worked and start else "."),
+                               EXIT_TRANSPORT, {"id": tid}) from None
+    if worked:
+        return EXIT_OK
+    if before:
+        raise CliError("task_conflict", f"{known}.", "Go on with it only if that was you (a lost reply, a crash, a restart); otherwise leave it alone.",
+                       EXIT_STARTED_BEFORE, refused)
+    said, hint = {None: ("is no longer there", "There is nothing left to report; go on listening."),
+                  "waiting": ("was never started", f"Run kabu tasks start {tid} first, then this command again."),
+                  "picked_up": (f"was started by {task.get('picked_up_by') or 'another computer'}", "Leave it alone.")}.get(
+                      status, (f"had already ended: {status}", "Nothing was recorded now: the note it has stays."))
+    raise CliError("task_conflict" if status else "not_found", f"{tid} {said}.", "Do not do it; go on listening." if start else hint, EXIT_NOT_YOURS, refused)
 
 
 def cmd_session(cmd: str, a: JSON) -> int:
@@ -1293,7 +1875,14 @@ def cmd_session(cmd: str, a: JSON) -> int:
         raise CliError("session_ended", f"The session of --external-id {a['external_id']} has ended.",
                        "Start another with a new --external-id.", EXIT_TRANSPORT)
     if update:
-        session = api.call("PATCH", "/v2/sessions/" + urllib.parse.quote(str(session.get("id")), safe=""), update)
+        sid = str(session.get("id"))
+        try:
+            session = api.call("PATCH", "/v2/sessions/" + urllib.parse.quote(sid, safe=""), update)
+        except CliError as e:
+            flags = [o.flags[0] for o in COMMANDS["session update"].opts if o.path and a.get(o.dest) is not None]
+            named = CliError(e.code, f"{sid} is open, but whether it shows its {' and '.join(update)} is not known: {e.message}",
+                             f"Do not start it again. Set that with: kabu session update {sid} {' … '.join(flags)} …", e.exit, {**e.extra, "id": sid})
+            raise if_gone(named, "start another") from None
     return emit(session)
 
 
@@ -1306,7 +1895,7 @@ def cmd_status(cmd: str, a: JSON) -> int:
 
 
 def if_gone(e: CliError, then: str) -> CliError:
-    """The API's 404 for a message or session, with a hint that says what it means; any other error as it is."""
+    """The API's 404 for a message, session or interview, with a hint that says what it means; any other error as it is."""
     return CliError(e.code, e.message, f"It was deleted (as when its project is) or never existed: {then}.", e.exit,
                     e.extra) if e.extra.get("status") == 404 else e
 
@@ -1319,8 +1908,12 @@ def cmd_whoami(cmd: str, a: JSON) -> int:
         org: Optional[JSON] = api.call("GET", "/v2/org")
     except CliError:
         org = None  # GET /v2/org needs org:write, which agent keys lack; GET /v2/me takes only a signed-in human
+    cfg = load_config()
+    saved = cfg.get("org_name") if cfg.get("api_key") == api.key else None  # that login's workspace, never another key's
     project, source = resolve_project()
-    return emit({"ok": True, "capabilities": capabilities, "org": org, "org_name": (org or {}).get("name") or load_config().get("org_name"),
+    features = capabilities.get("features") if isinstance(capabilities, dict) else None
+    calls = isinstance(features, list) and "calls" in features  # the account may ring a phone with --call
+    return emit({"ok": True, "capabilities": capabilities, "calls": calls, "org": org, "org_name": (org or {}).get("name") or saved,
                  "project": project, "project_source": source, "agent": resolve_agent(), "base_url": api.base,
                  "config_path": str(default_config_path())})
 
@@ -1401,27 +1994,67 @@ def default_dir() -> Path:
                    "a temp folder, / or your home folder.", "Name the workspace: kabu project set NAME --dir ~/work/my-workspace")
 
 
+TEST_ASK = 'kabu ask "Did this reach your phone?"'
+
+
+def show_test() -> None:
+    """Print a command to run at the shell prompt. Setup never sends a message."""
+    print(f"\nTo try it, run this at the shell prompt\n  {TEST_ASK}\n"
+          "Answer in Kabu. Your answer will appear here, even if phone alerts are off.", file=sys.stderr)
+
+
+def show_pairing(code: str, link: str, lifetime: int) -> None:
+    if not setup_terminal():
+        # Scripts and the website transcript rely on the app line first, then the optional link and the role.
+        print(f"In the Kabu app, open Settings → Connect a computer and enter the code: {code}"
+              + (f"\nOr approve it in a browser: {link}" if link else "") + "\nOnly an admin or owner of the workspace can approve it.",
+              file=sys.stderr, flush=True)
+        return
+    duration = f"{lifetime // 60} min" if lifetime % 60 == 0 else f"{lifetime} sec"
+    print("Open Connect a computer in Kabu and enter this code on your phone\n\n"
+          f"  {code}    Expires in {duration}\n\n"
+          "Already past setup? Open Settings → Connect a computer.\n"
+          "Check the computer name and workspace before approving.\n"
+          "Only an admin or owner of the workspace can approve."
+          + (f"\n\nOr open this link in a browser\n  {link}" if link else "")
+          + "\n\nWaiting for approval. Keep this terminal open.", file=sys.stderr, flush=True)
+
+
 def device_login(api: Api, name: str) -> JSON:
     """RFC 8628: print a code for a person to approve in Kabu, then poll for this computer's own key."""
     auth = api.call("POST", "/v2/device_authorizations", {"name": name})
-    link = auth.get("verification_uri_complete") or auth.get("verification_uri")
-    print(f"In the Kabu app, open Connect a computer and enter the code: {auth.get('user_code')}"
-          + (f"\nOr approve it in a browser: {link}" if link else "") + "\nOnly an admin or owner of the workspace can approve it.",
-          file=sys.stderr, flush=True)
-    form = {"device_code": str(auth.get("device_code", "")), "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}
-    interval, deadline = float(auth.get("interval", 5)), time.monotonic() + float(auth.get("expires_in", 600))
-    while time.monotonic() < deadline:
-        time.sleep(interval)
+    code, device = auth.get("user_code"), auth.get("device_code")
+    interval, lifetime = auth.get("interval", 5), auth.get("expires_in", 600)
+    if (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}", code)
+            or not isinstance(device, str) or not device.strip() or len(device) > 256
+            or type(interval) is not int or interval < 0 or type(lifetime) is not int):
+        raise CliError("bad_response", "Kabu did not return a usable pairing code.", "Run kabu login --device again.", EXIT_TRANSPORT)
+    deadline = time.monotonic() + lifetime
+    if lifetime > 0:
+        show_pairing(code, auth.get("verification_uri_complete") or auth.get("verification_uri") or "", lifetime)
+    form, pause = {"device_code": device, "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}, float(interval)
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(pause, remaining))
+        if time.monotonic() >= deadline:
+            break
         try:
-            return api.call("POST", "/v2/device_authorizations/poll", form=form)
+            token = api.call("POST", "/v2/device_authorizations/poll", form=form)
         except CliError as e:  # the API answers a poll with an OAuth error code only
             if e.code == "access_denied":
                 raise CliError(e.code, "The code was denied in Kabu.", "Run kabu login --device again.", EXIT_REJECTED) from None
             if e.code == "expired_token":
                 break
-            if e.code not in ("authorization_pending", "slow_down"):
+            if may_pass(e) or e.code == "http_400":  # no network for a while, or a 400 that lost its code: this one can still be approved
+                interval = max(5, interval)
+            elif e.code not in ("authorization_pending", "slow_down"):
                 raise
             interval += 5 if e.code == "slow_down" else 0
+            pause = max(interval, e.after)  # a Retry-After is for the next poll alone
+            continue
+        key = token.get("access_token")
+        if not isinstance(key, str) or not re.fullmatch(r"[\x21-\x7e]+", key):
+            raise CliError("bad_response", "Kabu did not return a usable key for this computer.", "Run kabu login --device again.", EXIT_TRANSPORT)
+        return token
     raise CliError("expired_token", "The code expired before anyone approved it.", "Run kabu login --device again.", EXIT_EXPIRED)
 
 
@@ -1434,18 +2067,31 @@ def cmd_login(cmd: str, a: JSON) -> int:
     if a["api_key"] and a["device"]:
         raise CliError("conflicting_flags", "Give --api-key or --device, not both.", "Example: kabu login --device")
     cfg = load_config()
+    cfg.pop("org_name", None)  # the last login's workspace: only a pairing names the new one
     cfg.update(base_url=base_url(a["base_url"], cfg), **{k: a[k] for k in ("project", "agent") if a[k]})
     known: JSON = {}
-    if a["device"]:
+    if not a["device"] and a["api_key"] is None:
+        if not sys.stdin.isatty():
+            raise CliError("missing_flag", "kabu login needs --device or --api-key.", "Example: kabu login --device")
+        import getpass  # here only: every command would pay for it at start-up
+        try:
+            typed = getpass.getpass("Press Enter for a code to use on your phone, or paste an existing API key (hidden) > ").strip()
+        except EOFError:
+            raise CliError("missing_flag", "Login cancelled.", "Run kabu login --device to pair.") from None
+        if typed:
+            a["api_key"] = value(cmd, KEY, typed)
+    if a["api_key"]:
+        cfg["api_key"] = a["api_key"]
+    else:
         token = device_login(Api(cfg["base_url"]), a["name"])
         known = {k: token[k] for k in ("org_name", "project") if token.get(k)}
-        cfg.update(api_key=str(token.get("access_token", "")), **({"org_name": known["org_name"]} if "org_name" in known else {}))
-    else:
-        typed = "" if a["api_key"] or not sys.stdin.isatty() else getpass.getpass("Kabu API key: ").strip()
-        if not a["api_key"] and not typed:
-            raise CliError("missing_flag", "kabu login needs --device or --api-key.", "Example: kabu login --device")
-        cfg["api_key"] = a["api_key"] or value(cmd, KEY, typed)
-    return emit({"ok": True, **known, "config_path": str(save_config(cfg)), **agents_hint()})
+        cfg.update(api_key=token["access_token"], **({"org_name": known["org_name"]} if "org_name" in known else {}))
+    result = emit({"ok": True, **known, "config_path": str(save_config(cfg)), **agents_hint()})
+    if not a["api_key"] and (not a["device"] or setup_terminal()):
+        print("\nComputer connected. If agent setup opens, choose a tool or press Enter to skip.\n"
+              "You can run kabu agents setup any time.", file=sys.stderr)
+        show_test()
+    return result
 
 
 def tool_project() -> Optional[str]:
@@ -1479,7 +2125,7 @@ def cmd_mcp(cmd: str, a: JSON) -> int:
         """POST one message, and show each message of the reply as it comes: the JSON body, or each event of a stream."""
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "Authorization": f"Bearer {api.key}", "User-Agent": f"kabu-cli/{VERSION}", **session}
-        with OPEN(urllib.request.Request(url, line, headers, method="POST"), timeout=api.timeout + WAIT) as resp:
+        with send_request("POST", url, line, headers, api.timeout + WAIT) as resp:
             if resp.headers.get("Mcp-Session-Id"):
                 session["Mcp-Session-Id"] = resp.headers["Mcp-Session-Id"]
             if "text/event-stream" not in resp.headers.get("Content-Type", ""):
@@ -1509,6 +2155,7 @@ def cmd_mcp(cmd: str, a: JSON) -> int:
                     takes.update(t["name"] for t in reply["result"]["tools"] if "project" in t["inputSchema"]["properties"])
                 except (KeyError, TypeError):
                     pass  # a list without schemas: no tool gets a project
+            presence.ended(msg, reply)
             write(reply)
             answered = answered or isinstance(reply, dict) and "method" not in reply and reply.get("id") == rid
 
@@ -1526,6 +2173,7 @@ def cmd_mcp(cmd: str, a: JSON) -> int:
         printed = error_line(e)
         print(printed, file=sys.stderr, flush=True)
         if rid is not None and not answered:
+            # allow(json-from-outside-may-be-broken): the line that kabu itself made just above
             shown = json.loads(printed)["error"]  # as redacted: message and hint, then the code and the rest as data
             write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": f"{shown.pop('message')} {shown.pop('hint')}",
                                                           "data": shown}})
@@ -1547,10 +2195,11 @@ def cmd_mcp(cmd: str, a: JSON) -> int:
             project = tool_project() if isinstance(args, dict) and not args.get("project") and not bound else None
             if project and isinstance(args, dict):
                 args["project"] = project
-            if ses and isinstance(args, dict) and not args.get("session"):
+            keyed = isinstance(args, dict) and args.get("idempotency_key")  # its retry must be the same request, after a restart too
+            if ses and tool != "start_interview" and isinstance(args, dict) and not args.get("session") and not keyed:
                 args["session"] = ses  # the harness's automatic session, which its hooks and kabu send share
             if project or ses and isinstance(args, dict) and args.get("session") == ses:
-                line = json.dumps(msg).encode()
+                line = utf8_json(msg)
             if isinstance(msg, dict) and "method" in msg and "id" in msg:  # a request runs alongside the others
                 pending = [t for t in pending if t.is_alive()] + [threading.Thread(target=forward, args=(line, msg), daemon=True)]
                 pending[-1].start()
@@ -1565,43 +2214,57 @@ def cmd_mcp(cmd: str, a: JSON) -> int:
 
 
 class McpPresence:
-    """kabu mcp's presence (ADR 021, 022; CONTRACT.md, MCP bridge). Nothing before the first tool call; then the
-    harness's automatic session, got or created once on the hooks' HMAC ladder (one ses_ per run), and an online
-    record from source mcp, which stop() turns offline. It never ends the session."""
+    """kabu mcp's presence (ADR 021, 022; CONTRACT.md, MCP bridge). Nothing before the first tool call; then, at each, the
+    harness's automatic session as it is now (the hooks' HMAC ladder: one ses_ per run), and an online record from
+    source mcp, which stop() turns offline. It never ends the session."""
 
     def __init__(self, api: Api) -> None:
         self.api, self.started = api, False
-        self.session: Optional[str] = None
+        self.harness: Optional[Tuple[int, str, str]] = None
         self.folder: Optional[Path] = None
-        self.pid, self.sid = 0, ""
+        self.sid = ""
 
     def start(self) -> Optional[str]:
-        if self.started:
-            return self.session
-        self.started = True
-        parent = ancestors()[:1]  # only when a harness started it, as its MCP server: never a kabu mcp a script runs
-        agent, folder = (parent[0] if parent and parent[0][2] in AGENT_PROCESSES else None), runtime_dir()
-        if agent is None or not presence_on() or not own_dir(folder, create=True):
+        """The harness's session for this call: the one kept beside its records, which the reporter, kabu send and a new native
+        session replace, so it is read at every call; the first call also reports the lane online."""
+        first, self.started = not self.started, True
+        if first:
+            parent = ancestors()[:1]  # only when a harness started it, as its MCP server: never a kabu mcp a script runs
+            if parent and parent[0][2] in AGENT_PROCESSES and presence_on() and own_dir(runtime_dir(), create=True):
+                self.harness = parent[0]
+        if self.harness is None:
             return None
-        pid, lane, started = agent[0], f"l{agent[0]}", proc_start(agent[1])
+        (pid, token, name), folder = self.harness, runtime_dir()
+        lane, started = f"l{pid}", proc_start(token)
         got = fold(folder, pid).get(lane)
         if got is not None and got.rec["runtime"] != "offline" and started is not None and got.mtime >= started - 1:
             self.sid = str(got.rec.get("sid") or "")  # the hooks' session id, so the same session
-        elif os.environ.get("CLAUDE_PID") == str(pid):
+        elif first and os.environ.get("CLAUDE_PID") == str(pid):
             self.sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "") if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", os.environ.get(
                 "CLAUDE_CODE_SESSION_ID", "")) else ""
         try:
-            self.session = lane_session(self.api, installation(), folder, lane, {"pid": pid, "sid": self.sid}, agent[1], agent[2], 3.0)
+            session = lane_session(self.api, installation(), folder, lane, {"pid": pid, "sid": self.sid}, token, name, 3.0)
         except (OSError, ValueError):
-            self.session = None
-        if put_record(folder, pid, {"event": "mcp", "runtime": "online", "attention": None, "source": "mcp", "sid": self.sid, "pane": ""}):
-            self.folder, self.pid = folder, pid
+            session = None
+        if first and put_record(folder, pid, {"event": "mcp", "runtime": "online", "attention": None, "source": "mcp", "sid": self.sid, "pane": ""}):
+            self.folder = folder
             spawn_reporter(folder, self.api)
-        return self.session
+        return session
+
+    def ended(self, msg: Any, reply: Any) -> None:
+        """A call the API refused because the lane's session had ended: the next call gets a new one, as kabu send does."""
+        try:
+            code, session = json.loads(reply["result"]["content"][0]["text"])["code"], msg["params"]["arguments"]["session"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            return
+        if code == "session_ended" and self.harness:
+            lane = f"l{self.harness[0]}"
+            if read_json(runtime_dir() / f"{lane}.session.json").get("session") == session:
+                lane_ended(runtime_dir(), lane)
 
     def stop(self) -> None:
-        if self.folder is not None:
-            put_record(self.folder, self.pid, {"event": "end", "runtime": "offline", "attention": None, "source": "mcp", "sid": self.sid,
+        if self.folder is not None and self.harness is not None:
+            put_record(self.folder, self.harness[0], {"event": "end", "runtime": "offline", "attention": None, "source": "mcp", "sid": self.sid,
                                                "pane": ""})
             self.folder = None
 
@@ -2005,7 +2668,8 @@ def installation(bump: bool = False) -> JSON:
         fresh = {"instance": "pin_" + uuid.uuid4().hex[:24], "secret": os.urandom(32).hex(), "generation": 0}
         write_private(path, fresh, keep=not os.path.lexists(path))
         inst = read_json(path) or fresh
-    inst["generation"] = int(inst.get("generation") or 0)
+    counted = inst.get("generation")  # not a number, or one that no restarts add up to: damaged, and the API says where to go on
+    inst["generation"] = counted if type(counted) is int and 0 <= counted < 2 ** 31 else 0
     if bump:
         inst["generation"] += 1
         write_private(path, inst)
@@ -2390,6 +3054,8 @@ class Reporter:
         info = processes([int(seen[key].rec["pid"]) for key in new]) if new else {}
         for key in new:
             first, proc = seen[key], info.get(int(seen[key].rec["pid"]))
+            if proc is not None and not proc.name:
+                continue  # the system does not say whether it runs: ask again at the next look
             started = proc_start(proc.start) if proc else None
             if proc is None or proc.zombie or first.rec["runtime"] == "offline" or started is None or first.mtime < started - 1 \
                     or not lane_agent(first.rec, proc.name):
@@ -2442,7 +3108,7 @@ class Reporter:
 
     def check(self, now: float) -> None:
         """A harness whose process exited, is a zombie, or whose id another process took, or whose session ended,
-        reads offline: kill -0 at every look, ps every PRESENCE_RECHECK."""
+        reads offline: kill -0 at every look, the rest every PRESENCE_RECHECK."""
         due = {id(lane) for lane in self.lanes.values() if not lane.gone and now - lane.checked >= PRESENCE_RECHECK}
         info = processes([int(lane.rec["pid"]) for lane in self.lanes.values() if id(lane) in due]) if due else {}
         for lane in self.lanes.values():
@@ -2452,7 +3118,7 @@ class Reporter:
             if id(lane) in due:
                 lane.checked = now
                 proc = info.get(int(lane.rec["pid"]))
-                dead = dead or proc is None or proc.zombie or proc.start != lane.start
+                dead = dead or proc is None or proc.zombie or bool(proc.name) and proc.start != lane.start
             lane.gone = now if dead else 0.0
 
     def value(self, lane: Lane, now: float) -> Optional[Tuple[str, Optional[str]]]:
@@ -2685,7 +3351,7 @@ def copilot_restarts() -> List[JSON]:
     write its lane's records: a plugin updated since it started dates its hooks file after it, yet it runs the hooks it
     loaded."""
     names = {name for name, slug in AGENT_PROCESSES.items() if slug == COPILOT_SLUG}
-    procs = processes([int(n) for n in os.listdir(PROC) if n.isdigit()]) if (PROC / "self" / "stat").exists() else processes()
+    procs = processes(process_ids())
     folder = runtime_dir()
     lanes = fold(folder) if own_dir(folder) else {}
     found: List[JSON] = []
@@ -2701,7 +3367,7 @@ def copilot_restarts() -> List[JSON]:
             continue  # its hooks write its records: it reports already
         home = Path(env.get("COPILOT_HOME") or Path.home() / ".copilot")
         at = hooked_at(home)
-        if at is None or started < at - 1:  # ps gives whole seconds
+        if at is None or started < at - 1:  # macOS gives whole seconds
             found.append({"pid": pid, "home": str(home), "started_at": iso(started), "reason": "no_hook" if at is None else "started_before_hook",
                           "hint": ("Run kabu presence install --harness copilot, then restart this session: Copilot reads its hooks "
                                    "when a session starts" if at is None else "Restart this session: it started before its home "
@@ -2812,6 +3478,19 @@ def pi_install(a: JSON, install: bool) -> JSON:
 def ours(entry: Any) -> bool:
     """An entry kabu presence install wrote: its command runs the installed hook."""
     return HOOK_FILE in json.dumps(entry)
+
+
+def without_ours(entries: List[Any]) -> List[Any]:
+    """An event's entries without kabu's commands: a matcher group the user added to keeps theirs, and its matcher."""
+    kept: List[Any] = []
+    for entry in entries:
+        group = entry.get("hooks") if isinstance(entry, dict) else None
+        if not ours(entry):
+            kept.append(entry)
+        elif isinstance(group, list):
+            theirs = [command for command in group if not ours(command)]
+            kept += [{**entry, "hooks": theirs}] if theirs else []
+    return kept
 
 
 def digest(raw: bytes) -> str:
@@ -3012,7 +3691,7 @@ def settings_install(a: JSON, install: bool, path: Path, hook: Path, manifest_pa
     key, entry = str(path.resolve()), manifest.get(str(path.resolve())) or {}
     hooks: JSON = {}
     for event, entries in settings.get("hooks", {}).items():
-        kept = [e for e in entries if not ours(e)] if isinstance(entries, list) else entries
+        kept = without_ours(entries) if isinstance(entries, list) else entries
         if kept != []:
             hooks[event] = kept
     saved: List[str] = []
@@ -3027,7 +3706,9 @@ def settings_install(a: JSON, install: bool, path: Path, hook: Path, manifest_pa
             saved += [target.backup(raw)] if raw is not None else []
             target.replace(new, mode)
             manifest[key] = {"harness": a["harness"], "before": entry.get("before", digest(raw) if raw is not None else None),
-                             "backup": entry.get("backup", saved[0] if saved else None), "after": digest(new),
+                             "backup": entry.get("backup", saved[0] if saved else None),
+                             # Edited since kabu last wrote it: None, so uninstall takes out only kabu's entries.
+                             "after": digest(new) if not entry or raw is not None and digest(raw) == entry.get("after") else None,
                              "at": entry.get("at", time.time())}  # when it first got the hook: sessions started before lack it
     else:
         changed = raw is not None and (key in manifest or any(ours(e) for v in settings.get("hooks", {}).values() for e in (v if isinstance(v, list) else [])))
@@ -3041,7 +3722,7 @@ def settings_install(a: JSON, install: bool, path: Path, hook: Path, manifest_pa
                 target.replace(first, mode)  # as kabu left it: the bytes from before, exactly
             else:  # edited since: only kabu's entries go
                 updated = {**settings, "hooks": hooks}
-                if not hooks and "hooks" not in json.loads(first or b"{}"):
+                if not hooks and "hooks" not in parse_settings(path, first):
                     updated.pop("hooks")
                 target.replace((json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode(), mode)
         manifest.pop(key, None)
@@ -3282,16 +3963,15 @@ def agent_state(t: Target, path: Optional[Path] = None) -> JSON:
 
 
 def agents_hint(states: Optional[List[JSON]] = None) -> JSON:
-    """{"hint"} when a detected harness's target lacks Kabu's rules (absent, outdated or linked), else {}: it only reads
+    """{"hint"} when a detected harness's target lacks Kabu's rules or needs manual setup, else {}: it only reads
     those files, and never gets in the way of the command that asks."""
     try:
         found = [agent_state(t) for t in agent_targets(scan=False)] if states is None else states
     except (CliError, OSError):
         return {}
-    names = list(dict.fromkeys(AGENT_NAMES[s["harness"]] for s in found if s["state"] in ("absent", "outdated", "linked")))
+    names = list(dict.fromkeys(AGENT_NAMES[s["harness"]] for s in found if s["state"] not in ("installed", "not_detected")))
     named = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else "".join(names)
-    return {"hint": f"Run kabu agents install so {named} know Kabu's rules: to ask and update you through Kabu, with one project "
-                    "name per piece of work (kabu agents status shows each file)."} if names else {}
+    return {"hint": f"Run kabu agents setup to choose a tool and review how it will ask and update you. Needs setup: {named}."} if names else {}
 
 
 def unified(path: Path, old: Optional[bytes], new: Optional[bytes]) -> str:
@@ -3480,20 +4160,72 @@ def copilot_plugin(home: Path, write: bool) -> JSON:
     return out
 
 
+def setup_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+
+
+def setup_result(targets: List[JSON], hint: str) -> int:
+    machine_hint = f"{hint} Test from this computer: {TEST_ASK}"
+    code = emit({"ok": True, "changed": any(t.get("changed") for t in targets), "targets": targets, "hint": machine_hint})
+    if setup_terminal():
+        print(hint, file=sys.stderr)
+        show_test()
+    elif sys.stderr.isatty():
+        print(machine_hint, file=sys.stderr)
+    return code
+
+
 def cmd_agents(cmd: str, a: JSON) -> int:
-    """kabu agents status, install and uninstall (CONTRACT.md, Agent instructions)."""
+    """kabu agents setup, status, install and uninstall (CONTRACT.md, Agent instructions)."""
     action = cmd.split()[1]
     check(cmd, COMMANDS[cmd].opts, a)
-    named = set(a["harness"])
-    targets = [t for t in agent_targets() if not named or t.harness in named]
+    setup = action == "setup"
+    named = set(a.get("harness", []))
+    if setup and not setup_terminal():
+        return setup_result([], "No changes. Run kabu agents setup in a terminal, or copy kabu guide --rules into AGENTS.md.")
+    targets = [t for t in agent_targets(scan=not setup) if not named or t.harness in named]
+    if setup:
+        tools = list(dict.fromkeys(t.harness for t in targets if t.detected))
+        manual = "For one project, paste the output of kabu guide --rules into its AGENTS.md or equivalent."
+        if not tools:
+            return setup_result([], "No tools detected. Start your agent once, then run kabu agents setup. " + manual)
+        print("\nOptional agent setup\nChoose a tool to preview how it will use Kabu across all projects.\n"
+              "Nothing changes until you confirm.\n", file=sys.stderr)
+        for i, tool in enumerate(tools, 1):
+            print(f"  {i}. {AGENT_NAMES[tool]}", file=sys.stderr)
+        print("\nNumber or tool name (Enter to skip) > ", end="", file=sys.stderr, flush=True)
+        choice = sys.stdin.readline().strip().lower()
+        if not choice:
+            return setup_result([], "Skipped. Run kabu agents setup anytime.")
+        selected = next((tool for i, tool in enumerate(tools, 1) if choice in (str(i), tool, AGENT_NAMES[tool].lower())), None)
+        if not selected:
+            raise CliError("invalid_value", "That tool was not listed. Nothing changed.", "Run kabu agents setup and choose a listed number.")
+        selected_name = AGENT_NAMES[selected]
+        targets = [t for t in targets if t.detected and t.harness == selected]
+        action = "install"
     missing = sorted(named - {t.harness for t in targets if t.detected})
     if action == "install" and missing:
         raise CliError("missing_folder", f"{', '.join(AGENT_NAMES[m] for m in missing)}: no folder of its is here, so kabu has "
                        "nothing to add its rules to.", "Start that harness once, or leave it out of --harness, then run this again.")
     states = [agent_state(t) for t in targets]
+    if setup:
+        labels = {"absent": "Add rules", "outdated": "Update rules", "installed": "Already set up",
+                  "manual": "Manual setup", "linked": "Linked file"}
+        for st in states:
+            print(f"{labels.get(st['state'], st['state'])}  {st['file'] or AGENT_NAMES[st['harness']]}", file=sys.stderr)
+            if st.get("hint"):
+                print(st["hint"], file=sys.stderr)
+        if not any(st["state"] in ("absent", "outdated") for st in states):
+            if any(st["state"] != "installed" for st in states):
+                return setup_result(states, "Manual setup needed. See the target hint and run kabu guide --rules for copyable text.")
+            return setup_result(states, "Already installed. Start a new agent session to load the rules.")
+        print(f"\n{AGENT_RULES}\nApply these rules to {selected_name} for all projects? [y/N] ",
+              end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            return setup_result(states, "No changes. Run kabu agents setup anytime.")
     if action == "status":
         return emit({"ok": True, "version": VERSION, "targets": states, "legacy": [e for e, _ in agent_legacy(targets)], **agents_hint(states)})
-    install, write = action == "install", not a["dry_run"]
+    install, write = action == "install", not a.get("dry_run")
     manifest = read_json(kabu_home() / "agents.json")
     done: List[List[JSON]] = []
     legacy: List[Tuple[JSON, List[Target]]] = []
@@ -3525,10 +4257,17 @@ def cmd_agents(cmd: str, a: JSON) -> int:
         if install and a.get("plugin") and t.home is not None and t.detected:
             d[0]["plugin"] = copilot_plugin(t.home, write)
     results = [{k: v for k, v in r.items() if k != "diff" or not write} for d in done for r in d]
+    if setup:
+        hint = "Start a new agent session. Ask it to run kabu guide and use Kabu for updates and decisions."
+        if not shutil.which("kabu"):
+            hint = "Put kabu on your agent's PATH. " + hint
+        if any(t["state"] != "installed" for t in results):
+            hint += " Some files need manual setup; see kabu agents status."
+        return setup_result(results, hint)
     return emit({"ok": True, "version": VERSION, "dry_run": not write, "changed": any(r["changed"] for r in results)
                  or any(e.get("replaced") for e, _ in legacy), "targets": results, "legacy": [e for e, _ in legacy],
-                 **({} if not install or shutil.which("kabu") else {"hint": "No kabu on PATH, so these agents cannot run it: mkdir -p "
-                    "~/.local/bin && curl -fsSL https://usekabu.com/kabu -o ~/.local/bin/kabu && chmod +x ~/.local/bin/kabu"})})
+                 **({} if not install or shutil.which("kabu") else {"hint": 'No kabu on PATH, so these agents cannot run it: '
+                    'curl --create-dirs -fsSL https://usekabu.com/kabu -o ~/.local/bin/kabu && chmod +x ~/.local/bin/kabu && export PATH="$HOME/.local/bin:$PATH"'})})
 
 
 @dataclass(frozen=True)
@@ -3545,10 +4284,17 @@ COMMANDS = {
   kabu send "Tests passed" "412 passed, 0 failed" --file report.png --link "PR=https://github.com/o/r/pull/7"
   kabu send "Nightly report" - < report.md
   git diff | kabu send "Review this" --diff - --diff-path src/app.py""", MESSAGE, TEXT_ARG),
-    "ask": Command(cmd_message, "Ask a human and wait. Exit 0 approved or a choice or text given; 10 rejected; 20 expired; "
+    "ask": Command(cmd_message, "Choose the answer format. Bare ask shows Approve/Reject: use only for permission. Use -c for preferences, "
+                   "--type multi for multiple picks, --type text for explanations, or interview for a brief. Exit 0 approved or a choice or text given; 10 rejected or replied to a confirm; 20 expired; "
                    "21 cancelled or deleted.", """\
+  kabu ask "What should I change?" --type text
+  kabu ask "Which voice input failed?" "Add a note about what changed." -c "Mac using iPhone mic" -c "iPhone app"
+  kabu ask "Which ending?" "I suggest the demo because it proves the result." -c Demo -c Tagline
+  kabu ask "Which formats?" --type multi -c Portrait -c Landscape
   kabu ask "Deploy to prod?"                  approve (exit 0) or reject (exit 10)
-  kabu ask "Which env?" -c staging -c prod    a choice: exit 0 whatever is chosen, so branch on .option
+  kabu ask "Which env?" -c staging -c prod    a choice exits 0 for any answer. Read .text or .option
+  kabu ask "Deploy?"                         read comment with a decision, or text for a reply
+  kabu ask "Deploy?" --no-comment --no-reply  require a decision without a note field
   kabu ask "Release name?" --type text        the answer's text is what they typed
   kabu ask "Run it?" --action db.migrate --args '{"version": 42}' --irreversible""", MESSAGE, TEXT_ARG),
     "status": Command(cmd_status, "Print a message as the API has it; exit 0 whatever the answer, so read .resolution.decision.", """\
@@ -3571,6 +4317,71 @@ COMMANDS = {
   kabu project unset --dir ~/workspace/ctf-nov-2026""", PROJECT_SET),
     "project list": Command(cmd_project, "List your project map: each folder, its name, and whether the folder still exists.", """\
   kabu project list | jq -r '.projects[] | "\\(.project)  \\(.dir)"'""", (CONNECTION[3],)),
+    "interview": Command(cmd_interview, "Clarify one prompt. Agents: start with --once to return the invitation immediately. "
+                         "Without --once this streams JSON lines until the interview ends; only use with a live consumer.", """\
+  brief.json: [{"key":"cast","label":"Cast","description":"Who appears?","proposed":"Two people"}]
+  kabu interview --goal "Launch film" --schema brief.json --once
+  kabu interview say int_123 --rich "I suggest two colleagues. Who should appear?" --spoken "How about two colleagues?"
+  kabu interview listen int_123 --next --cursor 0
+  kabu interview update int_123 --values '{"cast":"Two colleagues"}'
+  kabu interview end int_123 --spoken "Two colleagues go to lunch."
+  After each reply, act immediately and listen again with the last listen's next_cursor. Only confirmed_brief is final.""", (
+        PROJECT, AGENT, Opt(("--goal",), "one-line goal, max 2000", "Launch film", path="goal", limit=2000),
+        Opt(("--schema",), "file containing a JSON array of slots"),
+        Opt(("--original-ask-id",), "ask to follow up", "msg_01J9Z", path="original_ask_id", limit=64, pattern=r"msg_[A-Za-z0-9]+"), FOLLOW) + CONNECTION),
+    "interview say": Command(cmd_interview, "Send a proposal with a natural spoken version.", """\
+  kabu interview say int_123 --rich 'Two people?' --spoken 'Shall we use two people?' --slot cast --option Two""", (
+        Opt(("--rich",), "Markdown for the screen, max 8000", "Two people?", path="rich", limit=8000), SPOKEN,
+        Opt(("--slot",), "target slot key, max 64", "cast", path="slot", limit=64, blank=True),
+        Opt(("--option",), "tap choice, up to 12, max 200", "Two", path="options", kind="list", limit=12, convert=tap_choice)
+    ) + CONNECTION, INTERVIEW_ID),
+    "interview listen": Command(cmd_interview, "Agents: use --next for one turn or --once for one hold. Without either, streams JSON lines until closure.", """\
+  kabu interview listen int_123 --cursor 4 --next
+  Process all events, respond, then immediately repeat with next_cursor. Never wait for the stream to close.""", (
+        Opt(("--cursor",), "last consumed cursor", "0", pattern=r"[0-9]{1,18}"), FOLLOW, NEXT_TURN) + CONNECTION, INTERVIEW_ID),
+    "interview update": Command(cmd_interview, "Revise the live brief.", """\
+  kabu interview update int_123 --values '{"cast":"Two people"}'""", (
+        Opt(("--values",), "JSON map of slot keys to answers"),) + CONNECTION, INTERVIEW_ID),
+    "interview end": Command(cmd_interview, "Propose closing. Keep listening until confirmed_brief is returned.", """\
+  kabu interview end int_123 --spoken 'Two developers leave for lunch.'""", (SPOKEN,) + CONNECTION, INTERVIEW_ID),
+    "tasks": Command(cmd_tasks, "Print the open tasks a person left in Kabu for an agent on this computer, oldest first: started (what this "
+                     "computer has in progress), waiting (what it may start; computer names it when the task is for no other), and listener, "
+                     "whether anything here listens for more.\nAfter a restart, go on only with one that you know you started yourself.", """\
+  kabu tasks
+  kabu tasks | jq -r '.waiting[] | "\\(.id)  \\(.computer.name // "any computer")  \\(.text)"'""", TASK_CONNECTION),
+    "tasks listen": Command(cmd_tasks, "Wait for tasks, and print one short JSON line for each. A line only offers a task: take it with kabu tasks "
+                            "start, which prints the whole text. Never act on the preview. A new listener prints again whatever nobody "
+                            "started, so none is lost when this one ends.\n"
+                            "Exit 0 once --once has printed or nobody reads its output, 20 when --timeout passed with nothing, 3 when it "
+                            "cannot go on: the hint says why.", """\
+  Claude Code: run it with the Monitor tool, timeout_ms at its maximum. Each line is a task. Run it again whenever it ends.
+    kabu tasks listen
+  Any other agent: run it with your tool's background option, not with &. It ends once it has printed. Take what it
+  printed, then run it again.
+    kabu tasks listen --once
+  What it prints: the text's length and how it begins, as a harness may cut a longer line.
+    {"event": "task", "id": "tsk_01J9Z", "next": "kabu tasks start tsk_01J9Z", "created_at": "…", "length": 18, "preview": "Fix the login test"}""", (
+        Opt(("--once",), "end once tasks were printed, instead of waiting for more", kind="flag"),
+        Opt(("--timeout",), "seconds to listen, 1 to 86400 (default: no limit); a reply that comes in drips can take longer", "600", kind="float",
+            bounds=(1, 86400), metavar="SECONDS"),
+    ) + TASK_CONNECTION),
+    "tasks start": Command(cmd_task, "Take a task before you do it: exactly one start of a task succeeds. Prints the task: act on its text. "
+                           "The person is told that you have it.\n"
+                           "Exit 0: it is yours, do it. 5: this computer started it before: go on only if that was you (a lost reply, a "
+                           "crash, a restart).\n4: do not do it: another computer has it, it has ended, or it is no longer there. 3: kabu could "
+                           "not find out: do what the hint says, usually run it again.", """\
+  kabu tasks start tsk_01J9Z""", TASK_CONNECTION, TASK_ID),
+    "tasks done": Command(cmd_task, "Say that a task you started is done. The person is told, with your NOTE. Prints the task.\n"
+                          "Exit 4: not recorded, as it was never started, is no longer there, or had already ended another way or with another note (then "
+                          "stdout has the task with the note that stays). 3: do what the hint says, usually run it again.", """\
+  kabu tasks done tsk_01J9Z "Fixed: the test waited for a clock that never moved. PR 412"
+  Do not kabu send the same news again, unless it has a file or a link, and never put the task's words in it: a report
+  can go to someone else.""", TASK_CONNECTION, TASK_END),
+    "tasks fail": Command(cmd_task, "Say that a task you started did not work out. The person is told, with your NOTE that says why. Prints the "
+                          "task. Exit codes as for kabu tasks done.", """\
+  kabu tasks fail tsk_01J9Z "The staging key has expired, so I could not deploy"
+  Do not kabu send the same news again, unless it has a file or a link, and never put the task's words in it: a report
+  can go to someone else.""", TASK_CONNECTION, TASK_END),
     "session start": Command(cmd_session, "Get or create a running session with a Live Activity. Prints the session.", """\
   export KABU_SESSION=$(kabu session start --title "Fix flaky auth test" | jq -r .id)
   kabu session start --title "Nightly build" --external-id run-77 --headline "Compiling" --progress 1/4""",
@@ -3582,9 +4393,19 @@ COMMANDS = {
     "session end": Command(cmd_session, "End a session; its pending asks are cancelled. Prints the session.", """\
   kabu session end --outcome success --summary "PR opened"
   kabu session end ses_01J9Z --outcome failure --dismiss-after 0""", SESSION_END, SESSION_ID),
-    "login": Command(cmd_login, "Save a key and defaults to the config file (mode 600). Exit 10: code denied; 20: expired.", """\
-  kabu login --device                   prints a code to enter in the Kabu app, then saves this computer's key
-  kabu login --api-key - < key.txt      no prompt; with no flag at a terminal, kabu asks for the key""", LOGIN),
+    "login": Command(cmd_login, "Connect this computer to Kabu. Sign in on your phone first.\n"
+                     "Only a workspace admin or owner can approve a computer.\n"
+                     "Kabu saves the key in a private file (mode 600). Exit 10 means denied, 20 expired.", f"""\
+  kabu login --device               get a code to enter on your phone
+  kabu login                        press Enter to pair, or paste a key at the hidden prompt
+  kabu login --api-key - < key.txt  read an existing key without prompting
+
+In Kabu, use Connect a computer during setup or open Settings → Connect a computer.
+Check the computer and workspace before approving. For a new code, run kabu login --device again.
+
+After pairing, run kabu agents setup to review optional agent rules.
+To test, run this and answer on your phone
+  {TEST_ASK}""", LOGIN),
     "mcp": Command(cmd_mcp, "Serve Kabu's MCP tools on stdin and stdout for a harness that starts it, through the API's /mcp "
                    "and the saved key. Exit 0 when stdin closes.", """\
   claude mcp add kabu -- kabu mcp       Claude Code; the kabu plugin adds it for you
@@ -3614,6 +4435,16 @@ COMMANDS = {
   kabu presence install --harness pi          an extension pi loads at its next start""", PRESENCE_SETTINGS),
     "presence uninstall": Command(cmd_presence, "Take the presence hook out of a harness's settings, after a backup.", """\
   kabu presence uninstall --harness claude""", PRESENCE_SETTINGS),
+    "agents setup": Command(cmd_agents, "Choose one tool to use Kabu across all projects. Review the files and rules first.\n"
+                            "Type y to apply them or press Enter to skip. Redirected input or output makes no changes.", f"""\
+  kabu agents setup     preview rules for one tool in this terminal
+  kabu agents status    check which tools have the rules
+
+For one project, paste the output of kabu guide --rules into its instructions.
+Start a new agent session to load the rules.
+
+You can test a paired computer even if you skip agent setup
+  {TEST_ASK}""", ()),
     "agents status": Command(cmd_agents, "Print, for each coding agent's global instructions, whether they have Kabu's rules: "
                              "installed, outdated, absent, linked, not_detected or manual; and legacy, files that carry them by "
                              "hand. Writes nothing.", """\
@@ -3644,6 +4475,9 @@ def run(args: List[str]) -> int:
     if head == "--version":
         print(f"kabu {VERSION}")
         return EXIT_OK
+    if args == ["guide", "--rules"]:
+        print(AGENT_RULES, end="")
+        return EXIT_OK
     if head == "guide" or args == ["help", "agents"]:  # what kabu is, its rules for agents, then every command's examples
         print(__doc__ + "\n" + AGENT_RULES + GUIDE + "".join(f"\n\nkabu {name}: {c.about}\n{c.examples}" for name, c in COMMANDS.items()))
         return EXIT_OK
@@ -3655,7 +4489,7 @@ def run(args: List[str]) -> int:
         close = difflib.get_close_matches(args[1], ("set", "unset", "list"), n=1)
         raise CliError("unknown_command", f"kabu project takes set, unset or list, not {args[1]!r}." + (f" Did you mean {close[0]!r}?" if close
                        else " kabu.py's project settings are not in kabu."), 'Example: kabu project set "CTF Nov 2026"')
-    name = " ".join(args[:2]) if head in ("session", "presence", "agents") or head == "project" and " ".join(args[:2]) in COMMANDS else head
+    name = " ".join(args[:2]) if head in ("session", "presence", "agents") or head in ("project", "interview", "tasks") and " ".join(args[:2]) in COMMANDS else head
     if name in COMMANDS:
         return COMMANDS[name].handler(name, parse(name, args[len(name.split()):]))
     if head in ("session", "presence", "agents"):
@@ -3665,11 +4499,15 @@ def run(args: List[str]) -> int:
                        + (f" Did you mean {close[0]!r}?" if close else ""), f"Example: kabu {head} {SUBCOMMAND_SAMPLES[head]}")
     if head in LEGACY:  # never a message: a steering LaunchAgent may still run `kabu.py daemon`
         raise CliError("unknown_command", f"kabu has no {head!r} command: kabu.py's steering ({', '.join(LEGACY)}) is not in kabu.",
-                       f"Use the legacy kabu.py 0.2.0 for it. To send the word itself: kabu send {head}")
+                       "A person's tasks for an agent are in kabu tasks; for steering use the legacy kabu.py 0.2.0. "
+                       f"To send the word itself: kabu send {head}")
     close = difflib.get_close_matches(head, NAMES, n=1, cutoff=0.75) if head.isalpha() else []
     if close:
         raise CliError("unknown_command", f"kabu has no {head!r} command. Did you mean {close[0]!r}?",
                        f"Run: kabu {close[0]} --help (to send the word itself: kabu send {head})")
+    if re.fullmatch(r"[A-Za-z-]+", head) and re.fullmatch(r"[a-z]{3}_[0-9A-HJKMNP-TV-Z]{26}", " ".join(args[1:2])):  # a command one hoped for, not a message
+        raise CliError("unknown_command", f"kabu has no {head!r} command.", f"Run: kabu --help. To see a message: kabu status {args[1]}"
+                       f" (to send the words themselves: kabu send {head} {args[1]})")
     cmd = "ask" if {arg.split("=", 1)[0] for arg in args} & {"--ask", "--ask-text"} else "send"
     a = parse(cmd, args)
     if a["ask"] and not a["type"] and not a["allow_reply"] and tuple(c.strip().lower() for c in a["choice"]) in YES_NO:
@@ -3678,6 +4516,8 @@ def run(args: List[str]) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")  # the help has arrows and curly quotes, which not every terminal can write
     try:
         return run(list(sys.argv[1:] if argv is None else argv))
     except CliError as e:
