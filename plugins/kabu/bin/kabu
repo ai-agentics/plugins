@@ -58,6 +58,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -65,10 +66,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.response
 import uuid
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, NoReturn, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, ClassVar, Dict, Iterable, Iterator, List, Mapping, NamedTuple, NoReturn, Optional, Sequence, Set, Tuple
 
-VERSION = "2.21.0"
+VERSION = "2.23.0"
 EXIT_OK, EXIT_USAGE, EXIT_TRANSPORT = 0, 2, 3
 EXIT_NOT_YOURS, EXIT_STARTED_BEFORE = 4, 5  # kabu tasks: leave the task alone; this computer started it before
 EXIT_REJECTED, EXIT_EXPIRED, EXIT_CANCELLED = 10, 20, 21  # an ask's outcomes; login --device: denied, expired
@@ -702,14 +704,73 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-OPEN = urllib.request.build_opener(NoRedirect).open
+class OneLine(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+    """Keeps the line of an answer for the command's next request, where urllib opens one for each: from India that takes three
+    trips to the server and back, 0.3 s. Only an answer that was read to its end leaves a line behind."""
+
+    PAUSE = 3.0  # seconds; after a longer one the computer may have slept or changed its network, and the line be dead
+    kept: ClassVar[Dict[Tuple[str, str], Tuple[Any, float]]] = {}
+
+    def do_open(self, http_class: Any, req: Any, **args: Any) -> Any:
+        if not req.may_keep or req.has_proxy() or req._tunnel_host:
+            return super().do_open(http_class, req, **args)
+        line, read_at = self.kept.pop((req.type, req.host), (None, 0.0))
+        line = line or http_class(req.host, **args)
+        if line.sock and not (0 <= time.time() - read_at <= self.PAUSE and self.is_quiet(line.sock)):
+            line.close()  # it opens again by itself
+        line.timeout = req.timeout
+        if line.sock:
+            line.sock.settimeout(req.timeout)
+        headers = {name.title(): value for name, value in {**req.headers, **req.unredirected_hdrs}.items()}
+        try:
+            try:
+                line.request(req.get_method(), req.selector, req.data, headers)
+            except OSError as exc:
+                raise urllib.error.URLError(exc)
+            resp = line.getresponse()
+            if resp.status >= 300:  # an error is read by whoever catches it, and its line ends with it
+                if line.sock:
+                    line.sock.close()
+                    line.sock = None
+                resp.msg = resp.reason
+                return resp
+            said = resp.read()
+        except BaseException:
+            line.close()
+            raise
+        self.kept[req.type, req.host] = line, time.time()
+        answer = urllib.response.addinfourl(io.BytesIO(said), resp.headers, req.full_url, resp.status)
+        answer.msg = resp.reason  # type: ignore[attr-defined]
+        return answer
+
+    @staticmethod
+    def is_quiet(sock: Any) -> bool:
+        """Whether nothing has come since the last answer: neither the server's end of the line nor bytes that no request asked for."""
+        sock.settimeout(0)
+        try:
+            sock.recv(1)
+        except (BlockingIOError, ssl.SSLWantReadError):
+            return True
+        except OSError:
+            pass
+        return False
+
+    @classmethod
+    def end(cls) -> None:
+        while cls.kept:
+            cls.kept.popitem()[1][0].close()
 
 
-def send_request(method: str, url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float) -> Any:
+OPEN = urllib.request.build_opener(NoRedirect, OneLine).open
+
+
+def send_request(method: str, url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float, may_keep: bool = False) -> Any:
     """The answer to a request, to read in a `with`. The body goes in blocks, each within the timeout: as one buffer, all of it
     would have to go within one, so a slow network would cut a large one off."""
     body, length = (None, {}) if data is None else (io.BytesIO(data), {"Content-Length": str(len(data))})
-    return OPEN(urllib.request.Request(url, body, {**headers, **length}, method=method), timeout=timeout)
+    request = urllib.request.Request(url, body, {**headers, **length}, method=method)
+    request.may_keep = may_keep  # type: ignore[attr-defined]
+    return OPEN(request, timeout=timeout)
 
 
 @dataclass
@@ -720,6 +781,7 @@ class Api:
     key: str = ""
     timeout: float = 30.0
     retries: int = RETRIES
+    until: float = math.inf  # of time.monotonic(): no retry begins after it
 
     @classmethod
     def connect(cls, a: JSON) -> Api:
@@ -727,7 +789,8 @@ class Api:
         cfg = load_config()
         key = resolve_setting(a.get("api_key"), ("KABU_API_KEY", "AGENT_NOTIFIER_API_KEY"), cfg, "api_key").strip()
         if not key:
-            raise CliError("missing_api_key", "No Kabu API key.", "Set KABU_API_KEY=kabu_live_sk_…, or run: kabu login --api-key KEY")
+            raise CliError("missing_api_key", "No Kabu API key.", "Run kabu login --device to connect this computer to the Kabu app, "
+                           "or set KABU_API_KEY=kabu_live_sk_…")
         if not re.fullmatch(r"[\x21-\x7e]+", key):  # printable ASCII only: a header error would print the key whole
             raise CliError("invalid_api_key", "The API key (--api-key, KABU_API_KEY or the saved one) has a space, line break or "
                            "other character no key has.", "Save it again with: kabu login --api-key - < key.txt")
@@ -761,9 +824,10 @@ class Api:
         attempt, shown = 0, url.partition("?")[0]  # an upload's URL is signed: whoever reads its query may write the file
         while True:
             try:
-                with send_request(method, url, data, headers, timeout) as resp:
+                with send_request(method, url, data, headers, timeout, may_keep=True) as resp:
                     got = bytes(resp.read())
                 if answers and not got.strip():
+                    OneLine.end()  # whatever cut it is on this line
                     raise http.client.RemoteDisconnected("the answer was empty")
                 return got
             except urllib.error.HTTPError as exc:
@@ -772,7 +836,7 @@ class Api:
                 error = CliError("network_error", f"{method} {shown} failed: {getattr(exc, 'reason', exc)}.",
                                  "Check the network and KABU_BASE_URL, then run the same command again.", EXIT_TRANSPORT)
                 delay = 0.5 * 2 ** attempt
-            if delay is None or attempt == self.retries:
+            if delay is None or attempt == self.retries or time.monotonic() + delay > self.until:
                 raise error
             time.sleep(delay)
             attempt += 1
@@ -813,6 +877,164 @@ class Api:
             headers = {"Content-Type": ctype, **{k: v for k, v in (up.get("headers") or {}).items() if isinstance(v, str)}}
             self.request("PUT", self.base + url if url.startswith("/") else url, raw, headers, self.timeout, answers=False)
         return str(media["id"])
+
+
+# what a person can send, and the names kabu saves them under. "picture" in a name here means a recording too
+PICTURE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "audio/mp4": ".m4a", "audio/mpeg": ".mp3", "audio/wav": ".wav"}
+PICTURE_DAYS = 7  # how long a saved one stays at least, after kabu last printed it
+PICTURE_SECONDS = 60.0  # how long the words that some came with wait for all of them
+
+
+def save_picture(api: Api, media: JSON, until: float) -> str:
+    """Save a picture that a person sent, in kabu's cache, for this user alone, and return its path. Each API and key has a folder of
+    its own there. Its name comes from its id, never from the name it had, and its link gets no API key. No retry begins after `until`."""
+    mid, url, ext = str(media.get("id")), str(media.get("url") or ""), PICTURE_TYPES.get(str(media.get("content_type")))
+    if not ext or not re.fullmatch(r"med_\w+", mid, re.A):
+        raise CliError("bad_response", "Kabu did not say what it is.", "")
+
+    def whole(raw: bytes) -> bool:
+        return hashlib.sha256(raw).hexdigest() == media.get("sha256")
+
+    path = cache_dir() / "pictures" / hashlib.sha256(f"{api.base} {api.key}".encode()).hexdigest()[:12] / (mid + ext)
+    try:
+        if whole(path.read_bytes()):
+            path.touch()  # in use: kept for another PICTURE_DAYS
+            return str(path)
+    except OSError:
+        pass  # not here yet
+    url = api.base + url if url.startswith("/") else url
+    if not re.match("https?://", url):  # a file:// link would read this computer's
+        raise CliError("bad_response", "Kabu gave no link to it.", "")
+    raw = Api(api.base, "", 15.0, 1, until).request("GET", url, None, {"User-Agent": f"kabu-cli/{VERSION}"}, 15.0)
+    if not whole(raw):
+        raise CliError("bad_response", "It did not come whole.", "")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    part = path.with_name(f".{mid}.{uuid.uuid4().hex[:8]}")
+    try:
+        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(raw)
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+    return str(path)
+
+
+def save_pictures(api: Api, sent: Sequence[JSON]) -> List[Tuple[str, str]]:
+    """Save these, one after another, and say of each its "path", or the "error" for which it has none. After PICTURE_SECONDS that is
+    said of all that are not here: a thread fetches them, as no timeout of a line ends an answer that keeps coming slowly."""
+    import threading
+    until, saved = time.monotonic() + PICTURE_SECONDS, []
+
+    def fetch() -> None:
+        for media in sent:
+            if time.monotonic() > until:
+                return
+            try:
+                saved.append(("path", save_picture(api, media, until)))
+            except (CliError, OSError, ValueError) as e:  # ValueError: a link that is none
+                # allow(json-from-outside-may-be-broken): the line that kabu itself makes here, without keys
+                saved.append(("error", json.loads(error_line(e))["error"]["message"] if isinstance(e, CliError) else str(e)))
+
+    fetching = threading.Thread(target=fetch, daemon=True)
+    fetching.start()
+    fetching.join(PICTURE_SECONDS)
+    done = saved[:]
+    return done + [("error", "The network is too slow.")] * (len(sent) - len(done))
+
+
+def drop_old_pictures() -> None:
+    """Delete the saved pictures that kabu has not printed for PICTURE_DAYS."""
+    for old in (cache_dir() / "pictures").glob("*/*"):
+        try:
+            if old.stat().st_mtime < time.time() - PICTURE_DAYS * 86400:
+                old.unlink()
+        except OSError:
+            pass  # gone meanwhile, by another call's clean-up
+
+
+def pictures_of(holder: Any) -> List[JSON]:
+    """The pictures and recordings a person sent with an answer, a turn or a task."""
+    sent = holder.get("attachments") if isinstance(holder, dict) else None
+    return [media for media in sent if isinstance(media, dict)] if isinstance(sent, list) else []
+
+
+def is_sound(media: JSON) -> bool:
+    return str(media.get("content_type")).startswith("audio/")
+
+
+def several(count: int, what: str) -> str:
+    return f"{count} {what}{'s' * (count > 1)}"
+
+
+def bare(media: JSON) -> JSON:
+    """Make a picture what kabu prints of it: without its signed links, which anyone could open. Returns it as it was."""
+    whole = dict(media)
+    media.clear()
+    media.update({name: whole.get(name) for name in ("id", "content_type", *(("duration_ms", "size") if is_sound(whole) else ("width", "height")))})
+    return whole
+
+
+def with_pictures(api: Api, said: JSON, holders: Iterable[Any], again: str, onward: str = "") -> JSON:
+    """What to print for `said`, once the pictures and recordings in `holders`, parts of it, are saved here. It begins with a sentence
+    that names them all, one for each kind, for an agent that reads no further. One that cannot be had is named too, with the command
+    that tries `again`: it never hides the words it came with, nor holds them back for longer than PICTURE_SECONDS.
+    Whoever waits for what comes after this goes `onward`: `again` would only bring the same once more."""
+    onward = onward or again
+    drop_old_pictures()
+    sent = [shown for holder in holders for shown in pictures_of(holder)]
+    if not sent:
+        return coming(said, onward)
+    for shown, (name, value) in zip(sent, save_pictures(api, [bare(shown) for shown in sent])):
+        shown[name] = value
+    first = {}
+    for name, do, then, these in (("picture", "Open", "", [m for m in sent if not is_sound(m)]), ("recording", "Listen to", UNHEARD, [m for m in sent if is_sound(m)])):
+        paths = [m["path"] for m in these if "path" in m]
+        lost = len(these) - len(paths)
+        if these:
+            first[name + "s"] = (several(len(these), name) + " came with this." + (f" {do} {'them' if len(these) > 1 else 'it'} before you act: {' '.join(paths)}" if paths else "")
+                                 + (f" {lost} of them could not be fetched. Try again before you act: {again}" if lost else "") + then)
+    words = coming_words(said, onward)  # of a turn after those here
+    if words:
+        last = list(first)[-1]
+        first[last] += " " + words
+    return {**first, **said}
+
+
+UNHEARD = " If you cannot hear, use a tool that can, or tell the user so and ask what was said. Never guess."
+
+
+def on_their_way(said: JSON) -> str:
+    """What a person is adding to an answer that has not come yet, "2 pictures and 1 recording", or nothing."""
+    answering = said.get("answering")
+    count, sounds = (answering.get(name) for name in ("attachments", "audio")) if isinstance(answering, dict) else (0, 0)
+    count, sounds = (n if isinstance(n, int) else 0 for n in (count, sounds))
+    return " and ".join(several(n, what) for n, what in ((count - sounds, "picture"), (sounds, "recording")) if n > 0)
+
+
+def coming_words(said: JSON, onward: str) -> str:
+    """What to say of pictures or recordings that are on their way, or nothing. `onward` is the command that waits for them."""
+    what = on_their_way(said)
+    if not what:
+        return ""
+    return (f"The person was answering with {what} when this ended, and they did not arrive in time. This is no answer: ask again if you "
+            "still need one." if said.get("status") in ("expired", "cancelled", "ended") else f"The person is answering with {what}, still "
+            f"on the way. That is no answer yet: go on waiting: {onward}")
+
+
+def coming(said: JSON, onward: str) -> JSON:
+    """What to print for `said`: when pictures or recordings are on their way, it begins with that."""
+    words = coming_words(said, onward)
+    return {"recordings" if "picture" not in on_their_way(said) else "pictures": words, **said} if words else said
+
+
+def tell_coming(said: JSON, ident: str, told: bool) -> bool:
+    """While kabu waits: say once on stderr that pictures or recordings are on their way, so that nobody takes the silence for a
+    person who does not answer. Returns whether that is told."""
+    what = on_their_way(said)
+    if what and not told:
+        print(json.dumps({"notice": {"code": "pictures_coming", "id": ident, "message": f"The person is answering with {what}, "
+                                     "still on the way. That is no answer yet: go on waiting."}}), file=sys.stderr, flush=True)
+    return bool(what)
 
 
 def upload_type(name: str) -> str:
@@ -1064,11 +1286,11 @@ AGENT_RULES = """\
     for several picks, `--type text` for a name, explanation or ideas. Never ask “what” with approval buttons.
   - Approvals and choices offer a note and a written alternative by default. Read `.comment` with
     the decision. For a reply, read `.text` and follow up if a decision is still needed.
+    Output that begins with `pictures` or `recordings` names files the user sent: open every one before you act.
   - `kabu ask "Deploy to prod?"` exits 0 for approval. On exit 10 read the JSON.
     A rejection (`reject`) or guidance (`respond`) ends the ask without permission. Never infer approval from text.
-  - `kabu ask "Which env?" -c staging -c prod` returns `.option` or `.text`.
+  - `kabu ask "Which env?" -c staging -c prod` returns `.option` or `.text`; `kabu ask "Branch name?" --type text`, `.text`.
     Use `--no-reply` when the caller requires a listed option. `--no-comment` hides the note field.
-  - A typed answer: `kabu ask "Branch name?" --type text`: read `.text`.
   - Wait for an explicit answer. Rejection, expiry, cancellation and errors are never approval.
     If your tool may time out, use `kabu ask "Proceed?" --no-wait`, then repeat `kabu status ID --wait 50`
     with the returned id while pending. Do not ask twice. Status exit 0 is not approval: for a confirmation
@@ -1142,6 +1364,14 @@ GUIDE = """\nFor coding agents:
   only once its person turned calls on in the app. The ring is an ordinary iPhone call (CallKit: Lock Screen, CarPlay,
   the steering wheel). They answer by voice or keypad: 1 Approve, 2 Reject, # confirm, * cancel; "cut it" hangs up.
   A missed, declined or hung-up call leaves the ask pending and sends the push: it never counts as an answer.
+- Pictures and recordings: where the person's app offers it, up to 5 come with an answer, a task or an interview turn.
+  Do not ask for one: not every app can send it. kabu saves them on this computer, for at least 7 days after it last printed
+  them, and prints pictures or recordings first, a sentence with their paths; each is in attachments too, with its path, or an
+  error when it could not be fetched. Open them before you act: a picture with your image viewing tool, a recording (M4A,
+  MP3 or WAV) with a tool that can hear it. If you have none, tell the person so and never guess what is on it. In a line of
+  kabu tasks listen, pictures and recordings are their numbers; kabu tasks start saves them. A pictures_coming notice on
+  stderr, or either word first in a pending kabu status, means that they are still being uploaded: no answer yet, so go on
+  waiting and do not ask again.
 - If a tool call may time out before a human answers: kabu ask … --no-wait, then kabu status ID --wait 50.
   kabu status exits 0 whatever the answer: read .status and .resolution.decision.
 - Exit 3 with an error that names an ask's id: the ask is still open, so wait with kabu status ID --wait 50, never ask
@@ -1493,7 +1723,7 @@ def cmd_message(cmd: str, a: JSON) -> int:
     if cmd == "send" or a["no_wait"]:
         done: JSON = {"attachments": len(files)} if cmd == "send" else {"outcome": "pending"}
         return emit({"ok": True, "id": msg.get("id"), "status": msg.get("status"), **done, **context})
-    mid, deadline = str(msg.get("id")), time.monotonic() + body["expires_in"] + GRACE  # the API settles an ask at expiry
+    mid, deadline, told = str(msg.get("id")), time.monotonic() + body["expires_in"] + GRACE, False  # the API settles an ask at expiry
     hint = f"The ask is still open, so never ask it again; wait for its answer with: kabu status {mid} --wait 50"
     while msg.get("status") == "pending":
         if time.monotonic() > deadline:
@@ -1510,9 +1740,15 @@ def cmd_message(cmd: str, a: JSON) -> int:
             time.sleep(5)
         else:
             if msg.get("status") == "pending":  # from an API that stops, or a proxy that does not wait: never asked again at once
+                told = tell_coming(msg, mid, told)
                 time.sleep(max(0.0, asked + 1 - time.monotonic()))
     summary, code = classify_ask_outcome(msg, body["ask"]["type"])
-    return emit({**summary, **context}, code, sort=True)
+    summary = dict(sorted({**summary, **context}.items()))
+    if pictures_of(msg.get("resolution")):
+        summary = {"attachments": msg["resolution"]["attachments"], **summary}
+    elif on_their_way(msg):
+        summary["answering"] = msg["answering"]
+    return emit(with_pictures(api, summary, [summary], f"kabu status {mid}"), code)
 
 
 def auto_session(api: Api, body: JSON, key: str, scope: str = "") -> None:
@@ -1614,15 +1850,24 @@ def cmd_interview(cmd: str, a: JSON) -> int:
         client = Api(api.base, api.key, min(api.timeout, left - wait), 0) if left else api
         return client.call("GET", path + "/listen?cursor=" + cursor, wait=wait)
 
+    def listen_from(cursor: Any) -> str:
+        return f"kabu interview listen {path.rsplit('/', 1)[1]} --cursor {cursor}{' --next' if a.get('next') else ''}"
+
+    told = False
     while True:
+        listen_again = listen_from(cursor)
         late = CliError("network_error", "Kabu could not be reached for 10 minutes.", "The interview may still go on. Listen again: "
-                        f"kabu interview listen {path.rsplit('/', 1)[1]} --cursor {cursor}{' --next' if a.get('next') else ''}", EXIT_TRANSPORT)
+                        + listen_again, EXIT_TRANSPORT)
         asked = time.monotonic()
         try:
             page = look() if a["once"] else insist(time.monotonic() + 600, 5.0, late, look)
         except CliError as e:
             raise if_gone(e, over) from None
         terminal = page.get("status") in ("confirmed", "ended", "expired") and not page.get("has_more")
+        if a["once"] or page.get("events") or terminal:
+            page = with_pictures(api, page, page.get("events") or [], listen_again, listen_from(page.get("next_cursor", cursor)))
+        else:
+            told = tell_coming(page, path.rsplit("/", 1)[1], told)
         if a["once"] or a.get("next") and (page.get("events") or terminal):
             return emit(page)
         if page.get("events") or terminal:
@@ -1700,7 +1945,14 @@ def cmd_tasks(cmd: str, a: JSON) -> int:
     late = CliError("task_unknown", "It is not known which tasks are open.", "Run the same command again.", EXIT_TRANSPORT)
     queue = insist(time.monotonic() + 30, 5.0, late, lambda left: read_tasks(api, left))
     tasks = queue["tasks"][::-1]  # the API gives the newest first
-    return emit({"started": [t for t in tasks if t["status"] == "picked_up"], "waiting": [t for t in tasks if t["status"] == "waiting"],
+    notes = {}
+    for name, sound in (("pictures", False), ("recordings", True)):
+        some = [t["id"] for t in tasks if any(is_sound(media) is sound for media in pictures_of(t))]
+        if some:
+            notes[name] = f"Some of these came with {name}: {', '.join(some)}. kabu tasks start ID saves them here."
+    for media in (media for task in tasks for media in pictures_of(task)):
+        bare(media)
+    return emit({**notes, "started": [t for t in tasks if t["status"] == "picked_up"], "waiting": [t for t in tasks if t["status"] == "waiting"],
                  "listener": queue["listener"]}, words=True)
 
 
@@ -1753,10 +2005,11 @@ def offer(task: JSON) -> str:
     that the person did not add in Kabu says in which app."""
     flat, only, app = " ".join(task["text"].split()), task.get("computer"), " ".join(str(task.get("from") or "").split())[:40]
     name = (" ".join(str(only.get("name")).split()) or str(only.get("id"))) if isinstance(only, dict) else ""
-    most = min(200, len(flat))
+    most, sounds = min(200, len(flat)), [is_sound(media) for media in pictures_of(task)]
+    came = {name: n for name, n in (("pictures", sounds.count(False)), ("recordings", sounds.count(True))) if n}
     for cut in range(most + len(name) + 1):
         shown, named = max(0, most - cut), name[:len(name) - max(0, cut - most)]
-        line = readable({"event": "task", "id": task["id"], "next": f"kabu tasks start {task['id']}", "created_at": task.get("created_at"),
+        line = readable({"event": "task", "id": task["id"], **came, "next": f"kabu tasks start {task['id']}", "created_at": task.get("created_at"),
                          **({"from": app} if app else {}), **({"computer": named} if name else {}), "length": len(task["text"]),
                          "preview": flat[:shown] + ("…" if shown < len(flat) else "")})
         if len(line.encode("utf-16-le")) <= 2 * 480:
@@ -1829,6 +2082,10 @@ def cmd_task(cmd: str, a: JSON) -> int:
     before = status == becomes and start and not worked and task["yours"]
     known = f"{tid} was {did}" if worked else f"This computer started {tid} before"
     if worked or before or ended and not start:  # the words to act on, or the note that stays
+        if start:
+            task = with_pictures(api, task, [task], f"kabu tasks start {tid}")
+        for media in () if start else pictures_of(task):
+            bare(media)
         try:
             emit(task, words=True)
         except (OSError, AttributeError) as e:  # AttributeError: kabu was started without a stdout
@@ -1888,8 +2145,13 @@ def cmd_session(cmd: str, a: JSON) -> int:
 
 def cmd_status(cmd: str, a: JSON) -> int:
     check(cmd, STATUS, a)
+    api, mid = Api.connect(a), the_id(cmd, a["id"], "msg_")
     try:
-        return emit(Api.connect(a).call("GET", "/v2/messages/" + the_id(cmd, a["id"], "msg_"), wait=a["wait"] or 0))
+        msg = api.call("GET", "/v2/messages/" + mid, wait=a["wait"] or 0)
+        for file in pictures_of(msg):  # the agent's own, which it sent: no links, which anyone who reads this could open
+            for link in ("url", "thumbnail_url", "preview_url", "url_expires_at"):
+                file.pop(link, None)
+        return emit(with_pictures(api, msg, [msg.get("resolution")], f"kabu status {mid}" + (" --wait 50" if msg.get("status") == "pending" else "")))
     except CliError as e:
         raise if_gone(e, "it will never be answered, so do not wait on it; ask again if you still need it") from None
 
@@ -2113,6 +2375,7 @@ def cmd_mcp(cmd: str, a: JSON) -> int:
         bound = bool(Api(api.base, api.key, 3.0, 0).call("GET", "/v2").get("project"))
     except CliError:
         bound = True  # not known: add none, as before 2.4.0
+    OneLine.end()
 
     def write(reply: Any) -> None:
         with out:
@@ -4528,6 +4791,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return e.code if isinstance(e.code, int) else EXIT_OK
     except KeyboardInterrupt:
         return 130
+    finally:
+        OneLine.end()
     print(error_line(error), file=sys.stderr)
     return error.exit
 
