@@ -145,7 +145,8 @@ hashed ids, the client's name and the session's project leave the machine. Your 
 ## MCP tools
 
 The plugin also runs the `kabu` MCP server (`kabu mcp`, with the same login): `notify_human`, `ask_human`,
-`wait_for_human_answer` and `upload_file_for_human`. Use the CLI or the tools for a message, not both. For the tools
+`wait_for_human_answer`, `check_or_withdraw`, `upload_file_for_human`, `show_progress` and `tasks_from_human` (only when
+the user asked you to work on their tasks). `kabu_help` names the fields the schemas leave out. Use the CLI or the tools for a message, not both. For the tools
 that take a project, `kabu mcp` fills in the one `kabu send` would name, at each call, unless your key is bound to a
 project; the server names the agent after your client. Pass either only when the user names another.
 `ask_human` and `wait_for_human_answer` wait 25 s; to wait until the human replies, pass `max_wait_seconds: 3600`.

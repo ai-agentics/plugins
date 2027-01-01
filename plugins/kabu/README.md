@@ -105,8 +105,9 @@ kabu project list
 
 The plugin starts an MCP server named `kabu` as `python3 bin/kabu mcp`. It relays MCP over stdio to
 `https://usekabu.com/mcp` (or `KABU_BASE_URL`) with your saved key, so the agent also gets the tools `notify_human`,
-`ask_human`, `wait_for_human_answer` and `upload_file_for_human`. For the tools that take a project it fills in the
-project `kabu send` would name (Projects, above), at each call, unless your key is bound to a project. Check it with
+`ask_human`, `wait_for_human_answer`, `check_or_withdraw`, `upload_file_for_human`, `show_progress` (a run on your Lock
+Screen) and `tasks_from_human` (the tasks you left in the app, once you ask the agent to work on them). `kabu_help`
+names the rarer fields, which the listed schemas leave out. For the tools that take a project it fills in the project `kabu send` would name (Projects, above), at each call, unless your key is bound to a project. Check it with
 `/mcp` in Claude Code or Copilot CLI.
 For a conversation use `start_interview`, `interview_say`, `interview_listen`, `interview_update_brief` and
 `end_interview`. Ending requests review; only a `confirmed_brief` is approval.
