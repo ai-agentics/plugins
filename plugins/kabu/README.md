@@ -134,8 +134,8 @@ They need a POSIX shell (macOS or Linux). If you already use Kabu's older hooks 
 
 On by default. The app shows, on Threads and Agents, whether each agent session is working, idle (ready for a prompt),
 waiting for you at the computer (a permission prompt) or gone. The plugin's hooks write one small file per event in a
-private folder of yours on this computer (in its temp folder); they never read the event, never call the network and
-start no program, so they add about a millisecond to each event. One `kabu presence run` per computer, started by the
+private folder of yours on this computer (in its temp folder); they never call the network, and unless
+you wrote in a task (below) they never read the event and start no program, so they add about a millisecond to each event. One `kabu presence run` per computer, started by the
 hooks and gone 10 minutes after the last session ends, sends the state about once a minute, and at once when it
 changes.
 
@@ -144,6 +144,11 @@ client's own session id), the client's name (such as `claude-code`) and the proj
 sends with every message (when nothing names one, its folder's name and your computer's, until `kabu project set` names
 it). Never a prompt, a file path, a tool name or a title. `kabu send` and `kabu ask` in the same session go in that
 session, and when its project changes, its presence moves with its next message.
+
+**When you write in a task** that an agent works on, the same hooks bring your words to that agent alone: after its next tool call, or
+at the end of its turn. An agent at rest is woken: Claude Code by a hook that waits beside it, Copilot CLI by `kabu tasks wait`, which
+the agent runs in the background. While nobody writes, that costs no model turn. With presence off, the agent
+sees your words only when it runs `kabu tasks read`.
 
 | To | Run |
 |---|---|
