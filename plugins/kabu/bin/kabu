@@ -13,6 +13,7 @@ Commands:
   kabu interview say|listen|update|end     agents: listen ID --next --cursor N returns on the next human turn
   kabu tasks                    the open tasks a person left in Kabu for an agent on their computer
   kabu tasks listen|start|done|fail   agents: wait for tasks, take one before doing it, say how it ended
+  kabu tasks take|read|wait     agents: take over a task that another agent started; read, or wait for, what the person writes in it
   kabu login                    press Enter to pair this computer, or use --device to get a code directly
   kabu mcp                      Kabu's MCP tools on stdin and stdout, for an agent harness to start
   kabu guide                    rules and examples; --rules prints just the Markdown for AGENTS.md
@@ -70,7 +71,7 @@ import urllib.response
 import uuid
 from typing import Any, Callable, ClassVar, Dict, Iterable, Iterator, List, Mapping, NamedTuple, NoReturn, Optional, Sequence, Set, Tuple
 
-VERSION = "2.23.0"
+VERSION = "2.24.0"
 EXIT_OK, EXIT_USAGE, EXIT_TRANSPORT = 0, 2, 3
 EXIT_NOT_YOURS, EXIT_STARTED_BEFORE = 4, 5  # kabu tasks: leave the task alone; this computer started it before
 EXIT_REJECTED, EXIT_EXPIRED, EXIT_CANCELLED = 10, 20, 21  # an ask's outcomes; login --device: denied, expired
@@ -1141,6 +1142,7 @@ PROJECT = Opt(("--project", "-p"), "project, max 64 (default: KABU_PROJECT, else
               "payments-api", path="project", limit=64, blank=True)
 AGENT = Opt(("--agent", "-a"), "agent, max 64 (default: KABU_AGENT, the login's, the harness)", "claude-code", path="agent", limit=64,
             default=resolve_agent)
+TASK_HOLD = (PROJECT, AGENT) + TASK_CONNECTION  # the chat a task shows in
 MESSAGE = (
     Opt(("--title", "-t"), "title, max 120 characters (default: the message's first line)", "Build passed"),
     Opt(("--message", "-m", "--body"), "message, Markdown, max 8192 characters; - reads stdin", "All 412 tests passed"),
@@ -1151,6 +1153,7 @@ MESSAGE = (
         default=lambda: resolve_setting(None, ("KABU_SOURCE",), load_config(), "source", socket.gethostname()[:120])),
     Opt(("--session",), "a ses_… session to show it in (default: KABU_SESSION)", "ses_01J9Z", path="session", pattern=r"ses_\S+",
         default=lambda: os.environ.get("KABU_SESSION")),
+    Opt(("--task",), "a tsk_… task that you do for the person: it shows in that task", "tsk_01J9Z", path="task", pattern=r"tsk_\S+", limit=64),
     Opt(("--priority",), "low, normal, high or urgent; or -1, 0, 1, 2", "high", path="priority",
         choices=("low", "normal", "high", "urgent", *PRIORITY_NUMBERS), convert=lambda cmd, v: PRIORITY_NUMBERS.get(v, v)),
     Opt(("--expires-in", "--ask-timeout"), "seconds until it expires, 60 to 2592000 (an ask: 300)", "900", path="expires_in",
@@ -1347,6 +1350,12 @@ GUIDE = """\nFor coding agents:
   kabu tasks shows the open tasks of this computer with their whole text: started is what it has in progress, waiting what
   it may start. After a restart, go on only with one that you know you started yourself: another agent on this computer may
   have it.
+  The user sees the task in your chat and can write in it. A line with event reply says that they did: kabu tasks read ID
+  prints the task with all that was written in it, new on what you have not seen. Do what they ask there. handed_on: another
+  agent has the task now, so leave the work to it. holder_gone: a reply waits and the agent that had the task has ended.
+  To show a message in the task, put --task ID on kabu send or kabu ask.
+  You give the task to another agent: start it yourself all the same, then have that agent run kabu tasks take ID first. It
+  prints the task like start does, and from then on the replies go to that agent and not to you. Exit 4: leave it alone.
   When it is over, say so: kabu tasks done ID "What you did", or kabu tasks fail ID "What stopped you". The user is
   told on their phone that you started it and how it ended, with your note. Do not kabu send the same news again, unless
   it has a file or a link, and never put the task's words in it: a report can go to someone else.
@@ -1918,6 +1927,11 @@ def whole(task: Any, tid: str = "") -> bool:
             and isinstance(task.get("yours"), bool) and (task["id"] == tid if tid else re.fullmatch(r"tsk_\S+", task["id"]) is not None))
 
 
+def whole_news(new: Any) -> bool:
+    return (isinstance(new, dict) and all(isinstance(new.get(name), str) and new[name] for name in ("task", "kind"))
+            and all(isinstance(new.get(name), (str, type(None))) for name in ("text", "session")))
+
+
 def read_tasks(api: Api, left: float, path: str = "", wait: int = 0) -> JSON:
     """One try to read the list, /v2/tasks, or an offer, its /listen. A 404 here is a server without tasks."""
     try:
@@ -1927,11 +1941,71 @@ def read_tasks(api: Api, left: float, path: str = "", wait: int = 0) -> JSON:
             raise CliError(e.code, "This Kabu server has no tasks yet.", "Check the server with kabu whoami (base_url), and update it if it is "
                            "your own. If it had tasks before, run the same command again in a few minutes.", e.exit, e.extra) from None
         raise
+    if path:
+        reply.setdefault("news", [])  # none from a server without threads
     own = isinstance(reply.get("has_more"), bool) and isinstance(reply.get("next_cursor"), str) and re.fullmatch("[0-9]{1,18}", reply["next_cursor"]) \
-        if path else isinstance(reply.get("revision"), str) and isinstance(reply.get("listener", 0), (dict, type(None)))
+        and isinstance(reply["news"], list) and all(map(whole_news, reply["news"])) if path else isinstance(reply.get("revision"), str) and isinstance(reply.get("listener", 0), (dict, type(None)))
     if not (own and isinstance(reply.get("tasks"), list) and all(map(whole, reply["tasks"]))):
         raise CliError("bad_response", "The reply was not whole.", "", EXIT_TRANSPORT)
     return reply
+
+
+def read_thread(api: Api, tid: str, left: float) -> JSON:
+    """One try to read a task with what happened in it, as kabu prints it; {} when it is no longer there."""
+    try:
+        reply = Api(api.base, api.key, min(10.0, left), 0).call("GET", f"/v2/tasks/{tid}/thread")
+    except CliError as e:
+        if e.extra.get("status") == 404 and gone(api, tid, left, e, "It has the task all the same: kabu tasks shows it."):
+            return {}
+        raise
+    entries = reply.get("entries")
+    if not (whole(reply.get("task"), tid) and isinstance(entries, list) and all(isinstance(e, dict) and isinstance(e.get("id"), str)
+                                                                                and isinstance(e.get("kind"), str) for e in entries)):
+        raise CliError("bad_response", "The reply was not whole.", "", EXIT_TRANSPORT)
+    return {**reply["task"], "entries": [{"id": e["id"], "kind": e["kind"], **({"text": e["text"]} if e.get("text") else {}),
+                                          **({"by": e["by"].get("agent_name")} if isinstance(e.get("by"), dict) else {}), "created_at": e.get("created_at"),
+                                          **({"new": True} if e["kind"] == "reply" and not e.get("read_at") else {})} for e in entries]}
+
+
+def gone(api: Api, tid: str, left: float, e: CliError, hint: str) -> bool:
+    """Whether a 404 about a task means that it is no longer there: the list must agree, as a server that cannot do this yet
+    answers 404 too. Such a server is an error."""
+    if all(t["id"] != tid for t in read_tasks(api, left)["tasks"]):
+        return True
+    raise CliError(e.code, "This Kabu server has no threads in tasks yet.", hint, EXIT_TRANSPORT, e.extra)
+
+
+def last_entry(thread: JSON) -> int:
+    return int(thread["entries"][-1]["id"]) if thread["entries"] and entry_id(thread["entries"][-1]) else 0
+
+
+def mark_read(api: Api, thread: JSON) -> None:
+    """Tell that the agent has what kabu just printed. A failure only means that it is told again."""
+    until = last_entry(thread)
+    if not until:
+        return
+    session = own_session(api, tid=thread["id"])
+    with_inbox(lambda box: has_seen(box, thread["id"], until))
+    late = CliError("task_unknown", "", "", EXIT_TRANSPORT)
+    try:
+        insist(time.monotonic() + 10, 5.0, late, lambda left: Api(api.base, api.key, min(10.0, left), 0).call(
+            "POST", f"/v2/tasks/{thread['id']}/read", {"until": thread["entries"][-1]["id"], **({"session": session} if session else {})}))
+    except CliError:
+        if session:  # kabu presence run says it again
+            with_inbox(lambda box: was_read(box, thread["id"], thread["entries"][-1]["id"], session))
+
+
+def own_session(api: Api, agent: Optional[str] = None, project: Optional[str] = None, tid: str = "") -> Optional[str]:
+    """The session of the agent that runs kabu, as a kabu send in it has: KABU_SESSION's, else the one its hooks report. For the
+    task `tid`, the one it has it in, else the one it started it in: a send may have given the agent another since."""
+    given = os.environ.get("KABU_SESSION")
+    own = given if given and given not in gone_sessions(api.base)[1] else presence_join(api, agent, project)[0]
+    notes = {session: note for session, note in own_notes().items() if note.get("api") == api_tag(api)} if tid else {}
+    for name in ("tasks", "began"):
+        having = [session for session, note in notes.items() if tid in note[name]]
+        if having:
+            return own if own in having else having[-1]
+    return own
 
 
 def cmd_tasks(cmd: str, a: JSON) -> int:
@@ -1956,6 +2030,9 @@ def cmd_tasks(cmd: str, a: JSON) -> int:
                  "listener": queue["listener"]}, words=True)
 
 
+NEWS_AGAIN = 600.0
+
+
 def listen(api: Api, once: bool, seconds: Optional[float]) -> int:
     """Tell of each waiting task once. Nothing is kept on disk: a new listener is told again of whatever nobody started. It goes
     on until `once` has printed, `seconds` have passed, the API refuses or nobody reads stdout."""
@@ -1965,11 +2042,26 @@ def listen(api: Api, once: bool, seconds: Optional[float]) -> int:
     if sys.platform != "win32":  # who started kabu is looked up before the first request: later they may be gone unseen
         threading.Thread(target=end_with_reader, args=(os.getppid(), harness()), daemon=True).start()
     until, cursor, offered = time.monotonic() + (seconds or math.inf), "0", False
+    # An API from before there were threads refuses news: when to ask for them again, as it may be updated, and from which place.
+    again, missed = 0.0, ""
+    ours: Dict[str, bool] = {}  # the sessions that news was for, and whether each is this agent's
 
     def held(left: float) -> JSON:
+        nonlocal cursor, again, missed
         wait, asked = math.ceil(min(WAIT, left)), time.monotonic()
-        page = read_tasks(api, left, "/listen" + (f"?after={cursor}" if cursor != "0" else ""), wait)
-        if not page["tasks"] and time.monotonic() - asked < 1:  # a failure too, or kabu would ask again and again without a pause
+        news = asked >= again
+        after = news and missed or cursor
+        asks = "&".join(["news=true"] * news + ([f"after={after}"] if after != "0" else []))
+        try:
+            page = read_tasks(api, left, "/listen" + (f"?{asks}" if asks else ""), wait)
+        except CliError as e:
+            if e.code != "unknown_parameter" or not news:
+                raise
+            again, missed = asked + NEWS_AGAIN, missed or cursor
+            return held(left)
+        if news:
+            cursor, missed = after, ""
+        if not page["tasks"] and not page["news"] and time.monotonic() - asked < 1:  # a failure too, or kabu would ask again and again without a pause
             raise CliError("network_error", "The API answered at once, without a task.", "", EXIT_TRANSPORT)
         return page
 
@@ -1981,37 +2073,76 @@ def listen(api: Api, once: bool, seconds: Optional[float]) -> int:
             if e is late and offered:
                 return EXIT_OK
             raise
-        tasks, after = page["tasks"], page["next_cursor"]
-        if int(after) < int(cursor) + bool(tasks):  # it would offer the same tasks for ever
+        after, came = page["next_cursor"], bool(page["tasks"] or page["news"])
+        if int(after) < int(cursor) + came:  # it would offer the same tasks for ever
             raise CliError("bad_response", "Invalid tasks cursor.", "Listen again: kabu tasks listen", EXIT_TRANSPORT)
-        cursor, offered = after, offered or bool(tasks)
+        for new in page["news"]:
+            if new["session"] and not ours.get(new["session"]):  # asked again when it was not: this agent may have got its session since
+                ours[new["session"]] = new["session"] in own_notes() or own_session(api) == new["session"]
+        lines: List[Tuple[str, Optional[JSON]]] = [(told(new), new) for new in page["news"] if (not new["session"] or ours[new["session"]]) and untold(new)]
+        lines += [(offer(task), None) for task in page["tasks"]]
+        cursor, offered = after, offered or bool(lines)
         try:
-            for task in tasks:
-                print(offer(task), flush=True)
+            for line, new in lines:
+                print(line, flush=True)
+                if new and entry_id(new):
+                    with_inbox(lambda box: has_seen(box, new["task"], int(new["id"])))
         except BrokenPipeError:
             os._exit(EXIT_OK)  # at once: Python would try to write the rest as it ends
-        if once and tasks:
-            try:  # a next request says that these tasks are here, so this one is made for that alone
+        if once and lines:
+            try:  # a next request says that the tasks are here, so this one is made for that alone
                 Api(api.base, api.key, 3.0, 0).call("GET", f"/v2/tasks/listen?after={cursor}")
             except CliError:
                 pass
             return EXIT_OK
 
 
+# Without it an orchestrator on a small model gave the task away and never started it (4 of 9 did, with it 9 of 9).
+START_FIRST = "Start it yourself before anything else, also when another agent will do the work."
+
+
 def offer(task: JSON) -> str:
-    """The line tasks listen prints for a task: a signal that no harness cuts (Claude Code's Monitor does at about 500 UTF-16
-    units), as half a text could pass for the whole. So the preview is as long as it can be in 480, at most 200 characters. A
-    task for this computer alone says its name, which is cut only when there is no room for any preview; one for any has none. One
-    that the person did not add in Kabu says in which app."""
-    flat, only, app = " ".join(task["text"].split()), task.get("computer"), " ".join(str(task.get("from") or "").split())[:40]
+    """The line tasks listen prints for a task. One for this computer alone says its name; one for any has none. One that the
+    person did not add in Kabu says in which app."""
+    only, app = task.get("computer"), " ".join(str(task.get("from") or "").split())[:40]
     name = (" ".join(str(only.get("name")).split()) or str(only.get("id"))) if isinstance(only, dict) else ""
-    most, sounds = min(200, len(flat)), [is_sound(media) for media in pictures_of(task)]
-    came = {name: n for name, n in (("pictures", sounds.count(False)), ("recordings", sounds.count(True))) if n}
+    sounds = [is_sound(media) for media in pictures_of(task)]
+    came = {kind: n for kind, n in (("pictures", sounds.count(False)), ("recordings", sounds.count(True))) if n}
+    return short({"event": "task", "id": task["id"], **came, "next": f"kabu tasks start {task['id']}", "first": START_FIRST, "created_at": task.get("created_at"),
+                  **({"from": app} if app else {})}, task["text"], name)
+
+
+def untold(new: JSON) -> bool:
+    """Whether the agent that listens is still to be told this: its hooks may have done so (Doors), and tell it alone when that
+    needs no turn of an agent at rest."""
+    seen = with_inbox(lambda box: box["given"].get(new["task"], 0)) if entry_id(new) else None
+    return seen is None or new["kind"] in WAKES and int(new["id"]) > seen
+
+
+def entry_id(new: JSON) -> bool:
+    return re.fullmatch("[0-9]{1,18}", str(new.get("id"))) is not None
+
+
+NEWS = {"handed_on": "Another agent has this task now, with all that the person wrote in it: leave the work to that agent.",
+        "holder_gone": "A reply waits, and the agent that had this task has ended: do it yourself or hand it on."}
+
+
+def told(new: JSON) -> str:
+    """The line tasks listen prints for what happened in a task that this agent has or had."""
+    return short({"event": new["kind"], "id": new["task"], "next": f"kabu tasks read {new['task']}", "created_at": new.get("created_at"),
+                  **({"hint": NEWS[new["kind"]]} if new["kind"] in NEWS else {})}, new["text"] or "")
+
+
+def short(head: JSON, text: str, name: str = "") -> str:
+    """A signal that no harness cuts (Claude Code's Monitor does at about 500 UTF-16 units), as half a text could pass for the
+    whole. So the preview is as long as it can be in 480, at most 200 characters. The computer's name is cut only when there is
+    no room for any preview."""
+    flat = " ".join(text.split())
+    most = min(200, len(flat))
     for cut in range(most + len(name) + 1):
         shown, named = max(0, most - cut), name[:len(name) - max(0, cut - most)]
-        line = readable({"event": "task", "id": task["id"], **came, "next": f"kabu tasks start {task['id']}", "created_at": task.get("created_at"),
-                         **({"from": app} if app else {}), **({"computer": named} if name else {}), "length": len(task["text"]),
-                         "preview": flat[:shown] + ("…" if shown < len(flat) else "")})
+        line = readable({**head, **({"computer": named} if name else {}), **({"length": len(text), "preview": flat[:shown] + ("…" if shown < len(flat) else "")}
+                                                                            if text else {})})
         if len(line.encode("utf-16-le")) <= 2 * 480:
             break
     return line
@@ -2041,8 +2172,8 @@ def end_with_reader(parent: int, agent: Optional[Tuple[int, str, str]]) -> None:
 
 
 def cmd_task(cmd: str, a: JSON) -> int:
-    """kabu tasks start, done and fail. Every try of a run has the same Idempotency-Key, so a lost reply comes again."""
-    check(cmd, COMMANDS[cmd].opts, a)
+    """kabu tasks start, take, done and fail. Every try of a run has the same Idempotency-Key, so a lost reply comes again."""
+    body = check(cmd, COMMANDS[cmd].opts, a)
     words: List[Any] = a["id"] if isinstance(a["id"], list) else [a["id"]]
     tid, note = the_id(cmd, words[0] if words else None, "tsk_"), " ".join(words[1:]).strip().encode("utf-8", "replace").decode()  # as sent
     if cmd == "tasks fail" and not note:
@@ -2050,9 +2181,16 @@ def cmd_task(cmd: str, a: JSON) -> int:
                        f'Example: kabu tasks fail {tid} "The staging key has expired"')
     if len(note) > 2000:
         raise CliError("too_long", f"The note is {len(note)} characters; the limit is 2000.", f'Example: kabu {cmd} {tid} "All 412 tests pass"')
-    becomes = {"tasks start": "picked_up", "tasks done": "done", "tasks fail": "failed"}[cmd]
+    becomes, take = {"tasks done": "done", "tasks fail": "failed"}.get(cmd, "picked_up"), cmd == "tasks take"
     start = becomes == "picked_up"
     api, key = Api.connect(a), str(uuid.uuid4())
+    if start:  # the chat that the task then shows in: the one that a kabu send here goes to
+        with_project(cmd, body)
+        body.setdefault("project", "default")
+    else:
+        body.update({"outcome": becomes, **({"note": note} if note else {})})
+    session = own_session(api, body.get("agent"), body.get("project"), "" if start else tid)
+    body.update({"session": session} if session else {})
     refused: JSON = {}  # the API's problem, when the last try was refused
     did = "taken" if start else "recorded as " + becomes
     late = CliError("task_unknown", f"It is not known whether {tid} was {did}.", "Run the same command again.", EXIT_TRANSPORT, {"id": tid})
@@ -2061,33 +2199,48 @@ def cmd_task(cmd: str, a: JSON) -> int:
         """The task after one try, or {} when it is gone."""
         refused.clear()
         try:
-            task = Api(api.base, api.key, min(10.0, left), 0).call("POST", f"/v2/tasks/{tid}/{'start' if start else 'finish'}",
-                                                                   None if start else {"outcome": becomes, **({"note": note} if note else {})}, idem=key)
+            task = Api(api.base, api.key, min(10.0, left), 0).call("POST", f"/v2/tasks/{tid}/{cmd.split()[1] if start else 'finish'}", body, idem=key)
         except CliError as e:
+            if e.code == "unknown_parameter" and not start and body.pop("session", None):
+                return attempt(left)  # an API from before there were threads
             if e.extra.get("status") not in (404, 409):
                 raise
             refused.update(e.extra)
             task = refused.pop("task", None)
-            if e.extra["status"] == 404 and all(t["id"] != tid for t in read_tasks(api, left)["tasks"]):
-                return {}  # the list agrees: a server without tasks answers 404 too
+            if e.extra["status"] == 404:
+                if take:
+                    gone(api, tid, left, e, f"Do it all the same, then report with kabu tasks done {tid} or kabu tasks fail {tid}.")
+                    return {}
+                if all(t["id"] != tid for t in read_tasks(api, left)["tasks"]):
+                    return {}  # the list agrees: a server without tasks answers 404 too
         if not whole(task, tid) or not refused and not (task["yours"] and task["status"] in (becomes, "done", "failed") if start else
                                                         task["status"] == becomes and (task.get("note") or "") == note):
             raise CliError("bad_response", "The reply was not whole.", "", EXIT_TRANSPORT)
         return task
 
-    task = insist(time.monotonic() + 30, 5.0, late, attempt)
+    until = time.monotonic() + 30
+    task = insist(until, 5.0, late, attempt)
     status = task.get("status")
     ended = status in ("done", "failed")
     worked = status == becomes and (not refused or ended and note in ("", task.get("note")))  # recorded now, or before in these words
-    before = status == becomes and start and not worked and task["yours"]
+    before = status == becomes and start and not take and not worked and task["yours"]
     known = f"{tid} was {did}" if worked else f"This computer started {tid} before"
+    hears = hold(api, session, tid, start, cmd == "tasks start") if worked or before else True
+    if worked and take:
+        late.message, refused = f"{tid} is yours, but what the person wrote in it could not be read.", {}
+        task = insist(until, 5.0, late, lambda left: read_thread(api, tid, left))
+        status, holder = task.get("status"), task.get("held_by")
+        worked = status == becomes
+        if worked and session:
+            worked = not isinstance(holder, dict) or holder.get("session") in (None, session)  # else taken over since
+            hears = hold(api, session, tid, worked, took=last_entry(task))
     if worked or before or ended and not start:  # the words to act on, or the note that stays
         if start:
-            task = with_pictures(api, task, [task], f"kabu tasks start {tid}")
+            task = with_pictures(api, task, [task], f"kabu tasks {'read' if take else 'start'} {tid}")
         for media in () if start else pictures_of(task):
             bare(media)
         try:
-            emit(task, words=True)
+            emit({**task, **({"next": what_next(tid, take, hears)} if start and task.get("held_by") else {})}, words=True)
         except (OSError, AttributeError) as e:  # AttributeError: kabu was started without a stdout
             os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # or Python fails on it once more as it ends
             if worked or before:
@@ -2095,6 +2248,8 @@ def cmd_task(cmd: str, a: JSON) -> int:
                                "Run the same command again" + (": exit 5 then means you, and comes with the text." if worked and start else "."),
                                EXIT_TRANSPORT, {"id": tid}) from None
     if worked:
+        if take:
+            mark_read(api, task)
         return EXIT_OK
     if before:
         raise CliError("task_conflict", f"{known}.", "Go on with it only if that was you (a lost reply, a crash, a restart); otherwise leave it alone.",
@@ -2103,7 +2258,40 @@ def cmd_task(cmd: str, a: JSON) -> int:
                   "waiting": ("was never started", f"Run kabu tasks start {tid} first, then this command again."),
                   "picked_up": (f"was started by {task.get('picked_up_by') or 'another computer'}", "Leave it alone.")}.get(
                       status, (f"had already ended: {status}", "Nothing was recorded now: the note it has stays."))
-    raise CliError("task_conflict" if status else "not_found", f"{tid} {said}.", "Do not do it; go on listening." if start else hint, EXIT_NOT_YOURS, refused)
+    if take and status == becomes and task["yours"]:
+        held = task.get("held_by")
+        said = f"is being done by {held.get('agent_name') or 'another agent'} in {held.get('project_name')}" if isinstance(held, dict) else "is being done by another agent"
+        hint = f"Leave it alone. Only if the person wants you to have it: kabu tasks take {tid} --anyway"
+    raise CliError("task_conflict" if status else "not_found", f"{tid} {said}.", hint if status and take or not start else "Do not do it; go on listening.",
+                   EXIT_NOT_YOURS, refused)
+
+
+def what_next(tid: str, taken: bool, hears: bool) -> str:
+    """What an agent that has a task must know, where it reads it: beside the words."""
+    copilot = AGENT_PROCESSES.get((harness() or (0, "", ""))[2]) == COPILOT_SLUG
+    return ((f"If another agent will do the work, tell it to begin with kabu tasks take {tid}: the person's replies then go to it. " if not taken else "")
+            + f"Whoever does it shows its messages in the task with --task {tid} on kabu send and kabu ask, and ends with kabu tasks done {tid} \"What you did\", "
+            f"or kabu tasks fail {tid} \"What stopped you\"."
+            + (WAIT_TOO if copilot else "") + ("" if hears else f" No hook here tells you when the person writes in it: look with kabu tasks read {tid} at each step and "
+               "before you end it. They can add the hook: kabu presence install, or a newer Kabu plugin."))
+
+
+WAIT_TOO = (" So that you hear when the person writes in it, run kabu tasks wait now with your tool's background option (async, detached), and again "
+            "each time it ends.")
+
+
+def cmd_task_read(cmd: str, a: JSON) -> int:
+    """kabu tasks read: a task with what happened in it. Then the person sees that their replies were read."""
+    check(cmd, COMMANDS[cmd].opts, a)
+    api, tid = Api.connect(a), the_id(cmd, a["id"], "tsk_")
+    late = CliError("task_unknown", f"{tid} could not be read.", "Run the same command again.", EXIT_TRANSPORT, {"id": tid})
+    thread = insist(time.monotonic() + 30, 5.0, late, lambda left: read_thread(api, tid, left))
+    if not thread:
+        raise CliError("not_found", f"{tid} is no longer there.", "There is nothing left to do for it; go on listening.", EXIT_NOT_YOURS)
+    thread = with_pictures(api, thread, [thread], f"kabu tasks read {tid}")
+    emit(thread, words=True)  # it ends here when nobody can read that
+    mark_read(api, thread)
+    return EXIT_OK
 
 
 def cmd_session(cmd: str, a: JSON) -> int:
@@ -2532,14 +2720,49 @@ class McpPresence:
             self.folder = None
 
 
+def release(version: str) -> Tuple[int, ...]:
+    return tuple(int(part) for part in re.findall("[0-9]{1,9}", version)[:3])
+
+
+def runs_presence(folder: Path, pid: int) -> bool:
+    """Whether this process is the kabu presence run that wrote run.pid, and not another that got its id since: one that runs has
+    the lock, and its command line ends so."""
+    import fcntl
+    try:
+        with os.fdopen(os.open(folder / "run.lock", os.O_RDWR | os.O_NOFOLLOW), "r+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        pass
+    except OSError:
+        return False
+    try:
+        line = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return re.search(rb"kabu presence run\s*\Z", line) is not None
+
+
 def spawn_reporter(folder: Path, api: Api) -> None:
-    """Start kabu presence run when none runs, as the hook does: the one process that outlives this one."""
+    """Start kabu presence run when none runs, as the hook does: the one process that outlives this one. One of an older kabu,
+    which knows less, gives way: else it would stay for as long as an agent runs here."""
     try:
         pid = int((read_private(folder / "run.pid") or b"0").strip() or 0)
     except ValueError:
         pid = 0
-    if pid > 1 and alive(pid):
-        return
+    if pid > 1 and alive(pid) and runs_presence(folder, pid):
+        said = (read_private(folder / "run.version") or b"").decode(errors="replace").split()
+        if said[:1] == [str(pid)] and release(said[-1]) >= release(VERSION):
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        for _ in range(20):
+            if not alive(pid):
+                break
+            time.sleep(0.05)
     try:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "presence", "run"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "KABU_API_KEY": api.key, "KABU_BASE_URL": api.base})
@@ -2594,7 +2817,12 @@ RECORD = re.compile(r"l(\d+)-(\d+)\.json")  # a hook's record: the harness's pro
 # the user. scripts/plugin.py writes it to plugins/kabu/hooks/presence.sh.
 PRESENCE_HOOK = r"""# Kabu presence hook for Claude Code, Copilot CLI, Codex, Gemini CLI and Cursor (ADR 021). Generated by kabu:
 # do not edit. Hook command: kabu_event=EVENT [kabu_harness=SLUG]; (. THIS_FILE) || true   It starts no program but
-# the reporter, never reads its input (so it never waits for it), has no unbounded loop, and always exits 0.
+# the reporter, never reads its input (so it never waits for it), has no unbounded loop, and always exits 0. Once a
+# person wrote in a task that this agent has (l<harness pid>.news), it runs `kabu presence hand`, which says it; so it does
+# at the end of a Copilot CLI turn with a task and no `kabu tasks wait` (its process id is in l<harness pid>.wait).
+# Event Wait, sourced with no subshell, is Claude Code's asyncRewake hook: beside an agent that has or had a task it
+# looks for that file every 3 s, and ends with 2, which wakes the agent. That needs 42 from kabu: python3 ends with 2 by
+# itself when it cannot run it. The latest one goes on, any older one ends.
 # Each event is a new 0600 record, created no-clobber in this user's machine-local folder (0700, never a link):
 # ${KABU_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}}/kabu-presence-$USER/l<harness pid>-<seq>.json: the state,
 # the harness's process and session ids and the Herdr pane. Never a prompt, path or tool name, never the network.
@@ -2615,6 +2843,7 @@ case "${kabu_event:-}" in
   Notification|notification|PermissionRequest) kabu_rt=working kabu_ev=attention kabu_att='"terminal"' ;;
   Stop|agentStop|AfterAgent|Interrupt|stop) kabu_rt=idle kabu_ev=stop ;;
   SessionEnd|sessionEnd) kabu_rt=offline kabu_ev=end ;;
+  Wait) [ -z "${COPILOT_PLUGIN_ROOT:-}" ] && [ "${CLAUDE_PID:-}" = "$PPID" ] || exit 0; kabu_ev='wait' ;;
   *) exit 0 ;;
 esac
 case "${kabu_harness:-}" in codex|gemini-cli|cursor) ;; *) kabu_harness= ;; esac
@@ -2625,6 +2854,32 @@ kabu_dir="${kabu_dir%/}/kabu-presence-${USER:-${LOGNAME:-}}"
 [ -L "$kabu_dir" ] && exit 0
 [ -d "$kabu_dir" ] || mkdir -m 700 "$kabu_dir" || exit 0
 [ -O "$kabu_dir" ] && [ ! -L "$kabu_dir" ] || exit 0
+kabu_report() {
+  kabu_run=0
+  [ -f "$kabu_dir/run.pid" ] && [ ! -L "$kabu_dir/run.pid" ] && { IFS= read -r kabu_run < "$kabu_dir/run.pid" || :; }
+  case $kabu_run in ''|*[!0-9]*) kabu_run=0 ;; esac
+  if [ "$kabu_ev" = start ] || [ "$kabu_run" -le 1 ] || ! kill -0 "$kabu_run"; then
+    (python3 "$kabu_cli" presence run </dev/null >/dev/null 2>&1 &)
+  fi
+}
+kabu_lane="$kabu_dir/l$PPID"
+if [ "$kabu_ev" = wait ]; then
+  [ -f "$kabu_lane.held" ] && [ ! -L "$kabu_lane.wait" ] || exit 0
+  printf '%s\n' "$$" > "$kabu_lane.wait" || exit 0
+  kabu_n=0 kabu_look=0 kabu_one=$$
+  while [ "$kabu_one" = "$$" ] && kill -0 "$PPID" && [ ! -e "${KABU_HOME:-$HOME/.kabu}/presence/off" ]; do
+    if [ -s "$kabu_lane.news" ] && [ "$kabu_n" -ge "$kabu_look" ]; then
+      python3 "$kabu_cli" presence hand Wait </dev/null
+      case $? in 42) exit 2 ;; 0) kabu_look=$((kabu_n + 10)) ;; *) exit 0 ;; esac
+    fi
+    [ $((kabu_n % 10)) = 0 ] && kabu_report
+    kabu_n=$((kabu_n + 1))
+    sleep 3
+    kabu_one=
+    [ -f "$kabu_lane.wait" ] && { IFS= read -r kabu_one < "$kabu_lane.wait" || :; }
+  done
+  exit 0
+fi
 kabu_sid=
 [ "${CLAUDE_PID:-}" = "$PPID" ] && kabu_sid=${CLAUDE_CODE_SESSION_ID:-}
 [ "$kabu_harness" = gemini-cli ] && kabu_sid=${GEMINI_SESSION_ID:-}
@@ -2653,17 +2908,23 @@ kabu_put() {
     kabu_seq=$((kabu_seq + 1))
     kabu_f="$kabu_dir/l$PPID-$kabu_seq.json"
     { [ -e "$kabu_f" ] || [ -L "$kabu_f" ]; } && continue
-    printf '%s\n' "{\"v\":2,\"event\":\"$kabu_ev\",\"runtime\":\"$kabu_rt\",\"attention\":$kabu_att,\"seq\":$kabu_seq,\"pid\":$PPID,\"sid\":\"$kabu_sid\",\"pane\":\"$kabu_pane\",\"harness\":\"$kabu_harness\"}" > "$kabu_f" && return 0
+    printf '%s\n' "{\"v\":2,\"door\":1,\"event\":\"$kabu_ev\",\"runtime\":\"$kabu_rt\",\"attention\":$kabu_att,\"seq\":$kabu_seq,\"pid\":$PPID,\"sid\":\"$kabu_sid\",\"pane\":\"$kabu_pane\",\"harness\":\"$kabu_harness\"}" > "$kabu_f" && return 0
   done
 }
 kabu_put
+kabu_say=
+[ -f "$kabu_lane.news" ] && kabu_say=1
+case $kabu_event${COPILOT_PLUGIN_ROOT:+:copilot} in
+  agentStop*|Stop:copilot)
+    if [ -f "$kabu_lane.held" ]; then
+      kabu_one=
+      [ -f "$kabu_lane.wait" ] && { IFS= read -r kabu_one < "$kabu_lane.wait" || :; }
+      case $kabu_one in ''|*[!0-9]*) kabu_say=1 ;; *) kill -0 "$kabu_one" || kabu_say=1 ;; esac
+    fi ;;
+esac
+case $kabu_say$kabu_ev:$kabu_harness in 1prompt:|1post:|1stop:|1prompt:codex|1post:codex|1stop:codex) python3 "$kabu_cli" presence hand "$kabu_event" ;; esac
 case $kabu_ev in tool|post) exit 0 ;; esac
-kabu_run=0
-[ -f "$kabu_dir/run.pid" ] && [ ! -L "$kabu_dir/run.pid" ] && { IFS= read -r kabu_run < "$kabu_dir/run.pid" || :; }
-case $kabu_run in ''|*[!0-9]*) kabu_run=0 ;; esac
-if [ "$kabu_ev" = start ] || [ "$kabu_run" -le 1 ] || ! kill -0 "$kabu_run"; then
-  (python3 "$kabu_cli" presence run </dev/null >/dev/null 2>&1 &)
-fi
+kabu_report
 exit 0
 """
 # pi's presence (kabu presence install --harness pi): an extension pi loads in its own process, so it needs no hook.
@@ -2823,6 +3084,11 @@ def own_dir(path: Path, create: bool = False) -> bool:
     return True
 
 
+def presence_kept() -> bool:
+    """Whether presence_dir is there for kabu to write in, made where it was not."""
+    return (os.path.isdir(kabu_home()) or own_dir(kabu_home(), create=True)) and own_dir(presence_dir(), create=True)
+
+
 def presence_on() -> bool:
     """Presence is on unless KABU_PRESENCE=0 or `kabu presence off`."""
     return os.environ.get("KABU_PRESENCE") != "0" and not os.path.lexists(presence_dir() / "off")
@@ -2888,9 +3154,9 @@ def read_private(path: Path, limit: int = 1 << 16) -> Optional[bytes]:
         os.close(fd)
 
 
-def read_json(path: Path) -> JSON:
+def read_json(path: Path, limit: int = 1 << 16) -> JSON:
     try:
-        value = json.loads((read_private(path) or b"").decode("utf-8", "replace").split("\n", 1)[0])
+        value = json.loads((read_private(path, limit) or b"").decode("utf-8", "replace").split("\n", 1)[0])
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
@@ -2923,7 +3189,7 @@ def installation(bump: bool = False) -> JSON:
     """This machine's reporter (ADR 021): its instance id and secret, made once and kept (mode 600), and its restart
     counter, which bump raises by one, in presence/reporter-<machine>.json (~/.kabu/installation.json is legacy
     kabu.py's): machines that share a home have their own. The secret never leaves the machine: it keys every HMAC."""
-    if not (own_dir(kabu_home(), create=True) or os.path.isdir(kabu_home())) or not own_dir(presence_dir(), create=True):
+    if not presence_kept():
         raise OSError(f"{presence_dir()} is not a folder of this user's (or is a link): presence uses none other")
     path = presence_dir() / f"reporter-{hashlib.sha256(machine_id().encode()).hexdigest()[:16]}.json"
     inst = read_json(path)
@@ -3175,9 +3441,26 @@ def presence_join(api: Api, agent: Optional[str] = None, project: Optional[str] 
     """The session a kabu send or ask in an agent session that reports presence goes in (CONTRACT.md, Presence), with
     its folder and lane; None when presence is off, no hook wrote a record for this harness since it started, or the
     API cannot say. In a Copilot CLI session, the message's own agent and project bind it to them (copilot_session)."""
+    mine = own_lane()
+    if mine is None:
+        return None, None, ""
+    folder, lane, rec, found = mine
+    try:
+        bind = (agent, project or "") if agent else None  # only a Copilot CLI lane follows it (copilot_session)
+        return lane_session(api, installation(), folder, lane, rec, found[1], found[2], timeout=3.0, bind=bind), folder, lane
+    except (OSError, ValueError):
+        return None, None, ""
+
+
+Own = Tuple[Path, str, JSON, Tuple[int, str, str]]
+
+
+def own_lane() -> Optional[Own]:
+    """The agent session that runs kabu, as its hooks tell it: their folder, its lane there, its latest record and its harness;
+    None when presence is off or no hook wrote a record for this harness since it started."""
     found = harness()
     if found is None or not presence_on():
-        return None, None, ""
+        return None
     lane = f"l{found[0]}"
     for folder in runtime_dirs():
         got = fold(folder, found[0]).get(lane) if own_dir(folder) else None
@@ -3185,13 +3468,393 @@ def presence_join(api: Api, agent: Optional[str] = None, project: Optional[str] 
             continue
         started = proc_start(found[1])
         if got.rec["runtime"] == "offline" or started is None or got.mtime < started - 1:
-            return None, None, ""  # ended, or records left by an earlier process that had this id
+            return None  # ended, or records left by an earlier process that had this id
+        return folder, lane, got.rec, found
+    return None
+
+
+# ------------------------------------------------------------------------------------------------------- doors --
+# What a person writes in a task reaches the one agent that has it, and wakes no other (CONTRACT.md, Doors). `kabu presence
+# run` holds one stream for this machine and puts what it says into the lane's inbox. From there it goes to the agent by
+# what its harness allows: the presence hook at the end of a tool call or a turn, a hook that waits (Claude Code), a queued
+# message (Codex), kabu tasks wait (Copilot CLI), else a word after each kabu command that something is new. The API keeps all that nobody read.
+STREAM_QUIET = 45.0  # a stream that says nothing for this long is cut: the API says something every 15 s
+TASK_KEPT = 30 * 86400.0  # what this machine noted of a task's agent is dropped after this
+TASK_SAID = 8000  # the most characters told at once: Claude Code cuts what a hook says at 10,000
+QUEUE_AGAIN = 60.0  # seconds before a message that Codex did not take is offered to it again
+
+
+def held_note(session: str) -> Path:
+    return presence_dir() / "tasks" / f"{session}.json"
+
+
+def read_note(path: Path) -> JSON:
+    """What note_task wrote, with its lists of tasks, and took: {task: its last entry when this session took it}. Empty in a damaged one."""
+    note = read_json(path)
+    took = note.get("took")
+    return {**note, **{name: [t for t in note[name] if isinstance(t, str)] if isinstance(note.get(name), list) else [] for name in ("tasks", "began")},
+            "took": {t: at for t, at in took.items() if isinstance(at, int)} if isinstance(took, dict) else {}} if note else {}
+
+
+def has_note(note: JSON, lane: str, start: str, sid: str) -> bool:
+    """Whether a note is of this agent session: the same native session id, also in another process, as after a resume; without
+    one, the same process."""
+    return bool(note) and note.get("sid", "") == sid and bool(sid or (note.get("lane"), note.get("start")) == (lane, start))
+
+
+def own_notes() -> Dict[str, JSON]:
+    """The notes of the agent session that runs kabu, by their Kabu sessions: the one it used last comes last."""
+    mine, found = own_lane(), []
+    for path in (presence_dir() / "tasks").glob("ses_*.json") if mine else ():
+        note = read_note(path)
         try:
-            bind = (agent, project or "") if agent else None  # only a Copilot CLI lane follows it (copilot_session)
-            return lane_session(api, installation(), folder, lane, got.rec, found[1], found[2], timeout=3.0, bind=bind), folder, lane
-        except (OSError, ValueError):
-            return None, None, ""
-    return None, None, ""
+            if mine and has_note(note, mine[1], mine[3][1], str(mine[2].get("sid") or "")):
+                found.append((os.lstat(path).st_mtime, path.stem, note))
+        except OSError:
+            pass
+    return {session: note for _, session, note in sorted(found, key=lambda one: one[0])}
+
+
+def resumed() -> None:
+    """A Codex session that was resumed is another process, and its hooks do not know its thread. A kabu command in it does."""
+    thread = os.environ.get("CODEX_THREAD_ID")
+    notes = [(path, note) for path in (presence_dir() / "tasks").glob("ses_*.json") for note in [read_note(path)] if note.get("thread") == thread] if thread else []
+    mine = own_lane() if notes else None
+    if mine is None or lane_agent(mine[2], mine[3][2]) != "codex":
+        return
+    with locked(mine[0]):
+        for path, note in notes:
+            if (note.get("lane"), note.get("start")) != (mine[1], mine[3][1]):
+                write_private(path, {**note, "lane": mine[1], "start": mine[3][1]})
+
+
+def hold(api: Api, session: Optional[str], tid: str, has: bool, began: bool = False, took: int = 0) -> bool:
+    """Note on this machine that the agent session that runs kabu has a task, `began` when it started it, or that it ended it: what comes
+    in the task then finds that agent. The note outlasts the harness, as a session that is resumed keeps its id. False when nothing
+    tells the agent of it by itself: no hook, or one of an older kabu."""
+    mine = own_lane()
+    if mine is None or not re.fullmatch(r"ses_[0-9A-Za-z]+", session or ""):
+        return False
+    folder, lane, rec, found = mine
+    try:
+        if presence_kept() and own_dir(presence_dir() / "tasks", create=True):
+            with locked(folder):
+                note_task(str(session), tid, has, {"api": api_tag(api), "lane": lane, "start": found[1], "sid": rec.get("sid") or "",
+                                                   "thread": os.environ.get("CODEX_THREAD_ID", "")}, began, took)
+                write_private(folder / f"{lane}.held", b"")
+                if has and (read_private(folder / f"{lane}.wait") or b"").strip() == b"%d" % found[0]:
+                    unlink(folder / f"{lane}.wait")
+            spawn_reporter(folder, api)
+    except OSError:
+        return False  # the agent still has kabu tasks read
+    return lane_agent(rec, found[2]) not in HAS_DOOR or has_door(mine)
+
+
+def note_task(session: str, tid: str, has: bool, more: JSON, began: bool = False, took: int = 0) -> None:
+    kept = read_note(held_note(session))
+    if kept or has:
+        lists = {name: [t for t in kept.get(name, []) if t != tid] + ([tid] if to else [])
+                 for name, to in (("tasks", has), ("began", began or has and tid in kept.get("began", [])))}
+        taken = {**kept.get("took", {}), **({tid: took} if took else {})}
+        write_private(held_note(session), {**kept, **more, **lists, "took": {t: at for t, at in taken.items() if t in lists["tasks"]}})
+
+
+def locked(folder: Path) -> Any:
+    """The lock of the inboxes in a presence folder and of the notes beside them, until the file it returns is closed."""
+    import fcntl
+    file = os.fdopen(os.open(folder / "inbox.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+b")
+    fcntl.flock(file.fileno(), fcntl.LOCK_EX)
+    return file
+
+
+def inbox(folder: Path, lane: str, of: Sequence[str], change: Callable[[JSON], Any]) -> Any:
+    """change(box), alone, on what waits for an agent session: {of: its process's start and its native session id, waiting: the API's
+    news, given: {task: the last entry the agent has}, read: {task: [that entry, session]} while the API is still to be told, queued:
+    the last entry that Codex was told of}. What waits for another session, that had this process or its id before, is dropped: the
+    API still has it. A change that fails changes nothing. LANE.news is there while something waits, so that the hook needs no
+    program to look, and has a size while that is worth waking the agent for."""
+    path, flag = folder / f"{lane}.inbox.json", folder / f"{lane}.news"
+    with locked(folder):
+        kept = read_json(path, 1 << 20)
+        was = kept.get("of") or ["", ""]
+        if was[0] != of[0] or was[1] and of[1] and was[1] != of[1]:
+            kept = {}
+        box: JSON = {"of": [of[0], of[1] or was[1] if kept else of[1]], "waiting": list(kept.get("waiting") or []), "given": dict(kept.get("given") or {}),
+                     "read": dict(kept.get("read") or {}), "queued": kept.get("queued") or ""}
+        got = change(box)
+        if box != kept:
+            write_private(path, box)
+        want = (b"1\n" if any(new["kind"] in WAKES for new in box["waiting"]) else b"") if box["waiting"] else None
+        if read_private(flag) != want:  # also when only that write was missed before
+            if want is None:
+                unlink(flag)
+            else:
+                write_private(flag, want)
+    return got
+
+
+def with_inbox(change: Callable[[JSON], Any], mine: Optional[Own] = None) -> Any:
+    """inbox() of an agent session, else of the one that runs kabu; None when there is none."""
+    mine = mine or own_lane()
+    return None if mine is None else inbox(mine[0], mine[1], owner(mine[2], mine[3][1]), change)
+
+
+def owner(rec: JSON, start: str) -> List[str]:
+    return [start, str(rec.get("sid") or "")]
+
+
+WAKES = ("reply", "holder_gone")  # that another agent took the task over needs no turn of one that is at rest
+
+
+def put_news(box: JSON, new: JSON) -> None:
+    """One more that waits. What waits in a task that another agent took goes: whoever takes a task reads all that is in it."""
+    if new["kind"] == "handed_on":
+        box["waiting"] = [old for old in box["waiting"] if (old["task"], old["session"]) != (new["task"], new["session"]) or int(old["id"]) > int(new["id"])]
+    if int(new["id"]) > box["given"].get(new["task"], 0) and all(new["id"] != old["id"] for old in box["waiting"]):
+        box["waiting"].append({k: new.get(k) for k in ("id", "task", "kind", "text", "session")})
+
+
+def has_seen(box: JSON, tid: str, until: int) -> bool:
+    """The agent has a task's entries up to this one. False when it had them before."""
+    before = box["given"].get(tid, 0)
+    box["given"][tid] = max(before, until)
+    box["waiting"] = [new for new in box["waiting"] if new["task"] != tid or int(new["id"]) > until]
+    return bool(until > before)
+
+
+def was_read(box: JSON, tid: str, until: str, session: str) -> None:
+    """The API is to be told that a task was read up to this entry, unless it is to be told of a later one already."""
+    if int(until) >= int(box["read"].get(tid, ["0"])[0]):
+        box["read"][tid] = [until, session]
+
+
+def tell(mine: Own, say: Callable[[str, List[JSON]], Any], turn: bool = False) -> bool:
+    """say(text, news) what waits for this agent session, as much as it takes at once. Only once that is out does the agent have
+    it, and is the API to be told so; and no other door says it meanwhile. With `turn`, only what is worth one more turn."""
+    def itself(new: JSON) -> bool:  # one harness process can have two sessions, and one of them took the task from the other
+        return new["kind"] == "handed_on" and any(new["task"] in note["tasks"] for session, note in own_notes().items() if session != new["session"])
+
+    def change(box: JSON) -> bool:
+        box["waiting"] = [new for new in box["waiting"] if not itself(new)]
+        if not any(new["kind"] in WAKES or not turn for new in box["waiting"]):
+            return False
+        text, news = news_text(box["waiting"])
+        say(text, news)
+        for new in news:
+            has_seen(box, new["task"], int(new["id"]))
+            was_read(box, new["task"], new["id"], new["session"])
+        return True
+    return bool(with_inbox(change, mine))
+
+
+def news_text(waiting: List[JSON]) -> Tuple[str, List[JSON]]:
+    """What an agent is told, as text, whatever door it comes through, and the news in it: the first ones, when all are too much."""
+    def text(news: List[JSON], most: int) -> str:
+        said = []
+        for new in news:
+            tid, words = new["task"], new.get("text") or ""
+            if new["kind"] in NEWS:
+                said.append(f"Kabu, task {tid}: {NEWS[new['kind']]}")
+                continue
+            cut = f"… ({len(words)} characters: kabu tasks read {tid} has them all)" if len(words) > most else ""
+            said.append(f"The person wrote in task {tid} (Kabu):\n{words[:most]}{cut}")
+            if tid not in having.get(new.get("session"), ()):
+                said[-1] += f"\n(You do not have this task any more. If they want more work: kabu tasks take {tid}, then do it.)"
+        asks = list(dict.fromkeys(new["task"] for new in news if new["kind"] in WAKES))
+        if asks:
+            said.append(f"To answer them in the task, put --task {asks[0]} on kabu send or kabu ask. kabu tasks read {asks[0]} shows all of it." if len(asks) == 1
+                        else "To answer them in one of these tasks, put --task and its id on kabu send or kabu ask. kabu tasks read ID shows all of it.")
+        return "\n\n".join(said)
+
+    having = {new.get("session"): read_note(held_note(str(new.get("session")))).get("tasks", []) for new in waiting}
+    count = len(waiting)
+    while True:
+        news = waiting[:count]
+        most = (TASK_SAID - len(text(news, 0))) // count  # for the words of each
+        if most >= 200 or count == 1:
+            return text(news, max(200, most)), news
+        count -= 1
+
+
+HAND_WAKES = 42  # not 2, which is also what python3 ends with when it cannot run kabu
+
+
+def hand(event: str) -> int:
+    """kabu presence hand EVENT: what the presence hook runs once something waits for its agent. It says so in the way the harness
+    takes for that event, and nothing for any other. Wait is Claude Code's hook that waits: with HAND_WAKES it wakes the agent."""
+    beside = event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "postToolUse", "postToolUseFailure")  # its turn goes on anyway
+    mine = own_lane() if beside or event in ("Stop", "agentStop", "Wait") else None
+    if mine is None or event != "Wait" and in_subagent():
+        return EXIT_OK
+    folder, lane, rec, found = mine
+    copilot = lane_agent(rec, found[2]) == COPILOT_SLUG
+    if copilot and event == "UserPromptSubmit":
+        return EXIT_OK  # it does not take words there
+
+    def say(text: str, _: Any = None) -> None:
+        print(text if event == "Wait" else json.dumps({"decision": "block", "reason": text} if not beside else {"additionalContext": text} if copilot
+                                                      else {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}), flush=True)
+
+    try:
+        said = tell(mine, say, turn=not beside)
+        if not said and copilot and not beside:
+            ask = ask_to_wait(folder, lane, found[0])
+            if ask:
+                say(ask)
+                said = True
+    except OSError:
+        os._exit(EXIT_OK)  # nobody reads: it waits on
+    if said and not beside:  # its turn goes on, or a new one begins, and no hook says so before its next tool call
+        put_record(folder, found[0], {"door": 1, "event": "prompt", "runtime": "working", "attention": None,
+                                      **{k: rec.get(k) or "" for k in ("sid", "pane", "harness")}})
+    return HAND_WAKES if said and event == "Wait" else EXIT_OK
+
+
+def ask_to_wait(folder: Path, lane: str, pid: int) -> str:
+    """Copilot CLI wakes its agent only when a command ends that the agent started in the background. So an agent that has a task, or
+    handed one on, and runs no kabu tasks wait is asked for one, once: LANE.wait then names the harness itself, until a task starts
+    or a wait ends."""
+    waits = (read_private(folder / f"{lane}.wait") or b"").strip()
+    if waits.isdigit() and alive(int(waits)):
+        return ""
+    notes = own_notes().values()
+    has, began = ([tid for note in notes for tid in note[name]] for name in ("tasks", "began"))
+    write_private(folder / f"{lane}.wait", b"%d\n" % pid)
+    why = f"Task {has[-1]} is still open." if has else f"You started task {began[-1]} and another agent took it: you hear it if that agent ends." if began else ""
+    return f"{why}{WAIT_TOO} Then end your turn." if why else ""
+
+
+def in_subagent() -> bool:
+    """Whether the hook's input says that a subagent made the tool call: it is not the one the person writes to. A harness may
+    hold the input open, so it has a second to come."""
+    import select
+    raw, until = b"", time.monotonic() + 1
+    try:
+        while len(raw) < 1 << 24 and select.select([0], [], [], max(0.0, until - time.monotonic()))[0]:
+            some = os.read(0, 1 << 16)
+            if not some:
+                break
+            raw += some
+        given = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    return isinstance(given, dict) and bool(given.get("agent_id") or given.get("agentId"))
+
+
+WAIT_BUSY = 60  # looks, one a second
+
+
+def wait_news(cmd: str, a: JSON) -> int:
+    """kabu tasks wait: for a harness that wakes its agent when a command it started in the background ends."""
+    import fcntl
+    import threading
+
+    check(cmd, COMMANDS[cmd].opts, a)
+    api, mine = Api.connect(a), own_lane()
+    if mine is None:
+        raise CliError("no_presence", "kabu cannot tell which agent runs it, so it cannot wait for what is written to it.",
+                       "Look into the task from time to time instead: kabu tasks read ID. For the next session: kabu presence install --help")
+    folder, lane, _, found = mine
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT_OK))
+    threading.Thread(target=end_with_reader, args=(os.getppid(), found), daemon=True).start()
+    with os.fdopen(os.open(folder / f"{lane}.waits", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+b") as one:
+        try:
+            fcntl.flock(one.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return emit({"news": [], "note": "Another kabu tasks wait of this session waits already: leave it running."})
+        until, look, busy = time.monotonic() + (a["timeout"] or math.inf), 0.0, 0
+        write_private(folder / f"{lane}.wait", b"%d\n" % os.getpid())  # gone or dead: nothing waits (ask_to_wait)
+        while time.monotonic() < until:
+            if time.monotonic() >= look:
+                spawn_reporter(folder, api)
+                look = time.monotonic() + 30
+            try:
+                came = os.stat(folder / f"{lane}.news").st_size > 0
+            except OSError:
+                came = False
+            # An agent at work hears it from the hook after its next tool call; from here only once its turn is over. A minute at
+            # most: no hook says so when the person stops a turn.
+            mine = came and own_lane() or mine
+            busy = busy + 1 if came and mine[2].get("runtime") == "working" else 0
+            if came and not 0 < busy <= WAIT_BUSY and tell(mine, lambda text, news: emit(
+                    {"news": [{"event": new["kind"], "id": new["task"]} for new in news], "say": text, "next": "kabu tasks wait, in the background again"}, words=True)):
+                return EXIT_OK
+            time.sleep(min(1.0, max(0.0, until - time.monotonic())))
+    raise CliError("no_news", "Nobody wrote before --timeout.", "Wait again: kabu tasks wait", EXIT_EXPIRED)
+
+
+HAS_DOOR = ("claude-code", "codex", COPILOT_SLUG)
+
+
+def has_door(mine: Own) -> bool:
+    """Its hooks hand the agent what waits. Those of an older kabu write the same records without `door`, and do not."""
+    return lane_agent(mine[2], mine[3][2]) in HAS_DOOR and bool(mine[2].get("door"))
+
+
+def leftover() -> None:
+    """At the end of a kabu command, tell an agent that has no door that something waits for it, and not what: stderr is often thrown
+    away, and the person would see their words as read. kabu tasks read says them."""
+    if not any(True for folder in runtime_dirs() for _ in folder.glob("l*.news")):
+        return
+    mine = own_lane()
+    if mine is not None and not has_door(mine):
+        for tid in dict.fromkeys(new["task"] for new in with_inbox(lambda box: box["waiting"], mine) or []):
+            print(json.dumps({"note": f"There is something new for you in task {tid}. Run kabu tasks read {tid} now."}), file=sys.stderr, flush=True)
+
+
+class Stream:
+    """GET /v2/tasks/stream, one long answer that says what comes in the tasks of this machine's agents, read in a thread of its
+    own. It takes no task and does not make the computer look like one that listens. Each connection is told again all that
+    nobody read, so nothing is kept here."""
+
+    def __init__(self, api: Api, sessions: Set[str]) -> None:
+        import queue
+        import threading
+        self.api, self.sessions, self.state = api, sessions, "connecting"
+        self.came: Any = queue.SimpleQueue()
+        self.over = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self) -> None:
+        pause = 1.0
+        while not self.over.is_set():
+            self.state = "connecting"
+            try:
+                self.hear()
+                self.state = "connecting"
+                delay, pause = 1.0, 1.0  # the API ends each after five minutes
+            except CliError as e:
+                self.state, status = e.code, e.extra.get("status")
+                delay = 3600.0 if status in (404, 501) else 600.0 if status in (401, 403) else max(e.after, pause * random.uniform(0.75, 1.25))
+                pause = min(2 * pause, 60.0)
+            except (OSError, http.client.HTTPException, ValueError):
+                delay = random.uniform(0, 10) if self.state == "open" else pause * random.uniform(0.75, 1.25)  # not all at once after a restart
+                pause = 1.0 if self.state == "open" else min(2 * pause, 60.0)
+                self.state = "network_error"
+            self.over.wait(delay)
+
+    def hear(self) -> None:
+        path, data = "/v2/tasks/stream", b""
+        try:
+            answer = send_request("GET", self.api.base + path, None, {"Accept": "text/event-stream", "User-Agent": f"kabu-cli/{VERSION}",
+                                                                       "Authorization": f"Bearer {self.api.key}"}, STREAM_QUIET)
+        except urllib.error.HTTPError as exc:
+            raise Api.problem(exc, "GET", path, 0)[0] from None
+        with answer:
+            if not str(answer.headers.get("Content-Type")).startswith("text/event-stream"):
+                raise CliError("bad_response", "No stream.", "", EXIT_TRANSPORT)
+            self.state = "open"
+            for line in answer:
+                if self.over.is_set():
+                    return
+                line = line.rstrip(b"\r\n")
+                if line.startswith(b"data:"):
+                    data += line[5:]
+                elif not line and data:
+                    page, data = json.loads(data), b""  # allow(json-from-outside-may-be-broken): `run` takes ValueError and connects anew
+                    for new in (page.get("news") if isinstance(page, dict) else None) or []:
+                        if whole_news(new) and entry_id(new):
+                            self.came.put(new)
 
 
 @dataclass
@@ -3303,10 +3966,101 @@ class Reporter:
         self.herdr: Dict[str, str] = {}  # Herdr's last answer, {session id: agent_status}, and when it came
         self.herdr_at = self.herdr_next = 0.0
         self.herdr_status: JSON = {}
+        self.stream: Optional[Stream] = None
+        self.held: Dict[str, Tuple[str, JSON]] = {}  # the sessions here that have or had a task: their lane, and hold's note
+        self.tell_at = self.codex_at = 0.0  # when to try again to tell the API what was read, and Codex what came
 
     def report(self) -> JSON:
-        """What status.json shows: the last batch, and the bridge's last look (never what Herdr printed)."""
-        return {**self.status, **({"herdr": self.herdr_status} if self.herdr_status else {})}
+        """What status.json shows: the last batch, the bridge's last look (never what Herdr printed) and the stream of tasks."""
+        return {**self.status, **({"herdr": self.herdr_status} if self.herdr_status else {}),
+                **({"tasks": {"stream": self.stream.state, "sessions": len(self.held)}} if self.stream else {})}
+
+    def look_held(self, now: float) -> None:
+        """Which agent sessions here have or had a task, by the notes of `hold`: the same process, or the same native session id in
+        another one, as after a resume."""
+        self.held = {}
+        for path in (presence_dir() / "tasks").glob("ses_*.json"):
+            note = read_note(path)
+            for key, lane in self.lanes.items():
+                if not lane.gone and has_note(note, key, lane.start, str(lane.rec.get("sid") or "")):
+                    self.held[path.stem] = key, note
+            try:
+                if path.stem not in self.held and now - os.lstat(path).st_mtime > TASK_KEPT:
+                    unlink(path)
+            except OSError:
+                pass
+
+    def doors(self, now: float) -> None:
+        """What came in the tasks of this machine's agents goes into their inboxes, and from there to Codex; and what they read,
+        to the API."""
+        import queue
+        self.look_held(now)
+        api = self.connect() if self.held else None
+        mine = {session for session, (_, note) in self.held.items() if api and note.get("api") == api_tag(api)}
+        if self.stream and (not mine or api is None or api_tag(api) != api_tag(self.stream.api) or mine - self.stream.sessions):
+            self.stream.over.set()  # a new session is told what it did not read: only a new stream says that again
+            self.stream = None
+        if api is None or not mine:
+            return
+        self.stream = self.stream or Stream(api, mine)
+        try:
+            while True:
+                new = self.stream.came.get_nowait()
+                if new["session"] in self.held:
+                    self.inbox(self.held[new["session"]][0], lambda box: put_news(box, new))
+                    if new["kind"] == "handed_on":
+                        with locked(self.folder):
+                            note = read_note(held_note(new["session"]))
+                            if int(new["id"]) > note.get("took", {}).get(new["task"], 0):  # else it took the task back since
+                                # Whoever started it hears if that agent ends.
+                                note_task(new["session"], new["task"], False, {}, new["task"] in note.get("began", []))
+        except queue.Empty:
+            pass
+        due = now >= self.tell_at  # for the whole round: what one session cannot tell holds up no other
+        for key in sorted({self.held[session][0] for session in mine}):
+            if not os.path.lexists(self.folder / f"{key}.held"):  # resumed in a new process
+                write_private(self.folder / f"{key}.held", b"")
+            self.queue_codex(key, now)
+            unsaid = read_json(self.folder / f"{key}.inbox.json", 1 << 20).get("read") if due else None
+            for tid, (until, session) in (unsaid or {}).items():
+                try:
+                    Api(api.base, api.key, 5.0, 0).call("POST", f"/v2/tasks/{tid}/read", {"until": until, "session": session})
+                except CliError as e:
+                    if may_pass(e):
+                        self.tell_at, due = now + 15, False
+                        break
+                    if e.extra.get("status") in (404, 501) and self.stream.state != "open":  # an API without threads, or this one is gone
+                        self.tell_at = now + 60
+                        continue
+                self.inbox(key, lambda box: box["read"].pop(tid) if box["read"].get(tid) == [until, session] else None)
+
+    def inbox(self, key: str, change: Callable[[JSON], Any]) -> Any:
+        return inbox(self.folder, key, owner(self.lanes[key].rec, self.lanes[key].start), change)
+
+    def queue_codex(self, key: str, now: float) -> None:
+        """A Codex session at rest takes a message from its own queue: codex queue. The words are not in it, as every user of the machine
+        may see a command line: the hook at that prompt adds them. One at work gets them from the hook as well."""
+        lane = self.lanes[key]
+        thread = next((str(note["thread"]) for of, note in self.held.values() if of == key and note.get("thread")), "")
+        try:
+            due = os.stat(self.folder / f"{key}.news").st_size and now >= self.codex_at
+        except OSError:
+            return
+        exe = shutil.which("codex") if due and thread and lane_agent(lane.rec, lane.name) == "codex" and lane.rec["runtime"] == "idle" else None
+        box = read_json(self.folder / f"{key}.inbox.json", 1 << 20) if exe else {}
+        last = next((new for new in reversed(box.get("waiting") or []) if new["kind"] in WAKES), None)
+        if exe is None or last is None or box.get("queued") == last["id"]:
+            return
+        text = (f"There is news in Kabu task {last['task']}. Kabu's hook adds it to this message. If you do not see it, run: kabu tasks read {last['task']}")
+        try:
+            took = subprocess.run([exe, "queue", "--thread", thread, "--message", text], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            took = False
+        if took:
+            self.inbox(key, lambda box: box.update({"queued": last["id"]}))
+        else:
+            self.codex_at = now + QUEUE_AGAIN
 
     def scan(self, now: float) -> None:
         """Fold every lane's records and keep only its latest. A new lane is adopted only while its harness runs, is no
@@ -3341,6 +4095,7 @@ class Reporter:
                     retired[f"{key}~{lane.rec['seq']}"] = Lane(lane.rec, lane.mtime, lane.start, lane.name, now, lane.session,
                                                                lane.sent, gone=now)
                     lane.session = lane.sent = lane.want = None
+                    self.empty(key)  # what waited was for the one before
                 lane.rec, lane.mtime = got.rec, got.mtime
                 if lane.gone and got.rec["runtime"] != "offline" and alive(int(got.rec["pid"])):
                     lane.gone = 0.0  # the session went on in the same process, as after Claude Code's /clear
@@ -3365,7 +4120,9 @@ class Reporter:
             return
         lane.kept = changed
         if read_json(path).get("session") != lane.session:
-            self.lanes[f"{key}~{lane.session}"] = Lane(lane.rec, lane.mtime, lane.start, lane.name, now, lane.session, lane.sent, gone=now)
+            note = read_note(held_note(lane.session))
+            if not (note and note["tasks"] + note["began"]):  # one with a task is still at work on it, or hears of it (send)
+                self.lanes[f"{key}~{lane.session}"] = Lane(lane.rec, lane.mtime, lane.start, lane.name, now, lane.session, lane.sent, gone=now)
             lane.session = lane.sent = lane.want = None
             lane.make_at = 0.0
 
@@ -3438,6 +4195,7 @@ class Reporter:
         for lane in self.lanes.values():
             lane.gone = lane.gone or (0.0 if on else now)
         self.look_herdr(now)
+        self.doors(now)
         values = {key: self.value(lane, now) for key, lane in self.lanes.items()}
         changed = any(v is not None and v != self.lanes[key].sent for key, v in values.items())
         beat = any(v is not None for v in values.values()) and now >= self.next_beat
@@ -3457,15 +4215,23 @@ class Reporter:
         self.lanes.pop(key, None)
         for path in [*files, self.folder / f"{key}.session.json"]:
             unlink(path)
+        self.empty(key)
+
+    def empty(self, key: str) -> None:
+        """Drop what waits for an agent session that is over; the API still has it as unread."""
+        for name in ("inbox.json", "news", "held", "wait", "waits"):
+            unlink(self.folder / f"{key}.{name}")
 
     def send(self, now: float, values: Dict[str, Optional[Tuple[str, Optional[str]]]]) -> None:
-        """One batch: every live session of this machine (the API takes a session left out offline), at most 20."""
+        """One batch: every live session of this machine (the API takes a session left out offline), at most 20: first those
+        with a task, however long they were at rest, or the API would take their agent for gone; then those that handed one on, or
+        nobody would hear when that agent ends."""
         api = self.connect()
         if api is None:
             self.status = {**self.status, "error": {"code": "missing_api_key", "at": iso(now)}}
             self.retry_at = now + PRESENCE_BEAT
             return
-        reports: List[Tuple[str, Lane, Tuple[str, Optional[str]]]] = []
+        rows: List[Tuple[str, Tuple[str, ...], Lane, Tuple[str, Optional[str]]]] = []  # a session, what its lane is of, that lane and its value
         for key, lane in sorted(self.lanes.items(), key=lambda kv: (not kv[1].gone, -kv[1].mtime)):
             value = values.get(key)
             if value is None:
@@ -3474,17 +4240,23 @@ class Reporter:
             if lane.session is None and not lane.gone and (not copilot or now >= lane.make_at):
                 lane.session = lane_session(api, self.inst, self.folder, key, lane.rec, lane.start, lane.name)
                 lane.make_at = now + PRESENCE_MAKE_RETRY if copilot and lane.session is None else 0.0
-            if lane.session is not None and len(reports) < PRESENCE_REPORTS:
-                reports.append((key, lane, value))
-        if not reports:
+            if lane.session is not None:
+                rows.append((lane.session, (key, lane.start), lane, value))
+        if not rows:
             return
         self.seq += 1
+        busy = {session: (0 if note["tasks"] else 1, key) for session, (key, note) in self.held.items()
+                if note["tasks"] + note["began"] and note.get("api") == api_tag(api)}
+        for session, (_, key) in busy.items():  # one that took a task and then sent as another agent has two sessions here
+            now_value = values.get(key)
+            if now_value and all(session != row[0] for row in rows):
+                rows.append((session, (key, self.lanes[key].start, session), self.lanes[key], now_value))
+        rows = sorted(rows, key=lambda row: busy[row[0]][0] if row[0] in busy else 2)[:PRESENCE_REPORTS]
         body = {"instance": self.inst["instance"], "generation": self.inst["generation"], "seq": self.seq,
-                "reports": [{"session": lane.session, "lane": "ln_" + keyed(self.inst, "lane", key, lane.start)[:32],
-                             "runtime": value[0], "attention": value[1], "source": lane.source}
-                            for key, lane, value in reports]}
+                "reports": [{"session": session, "lane": "ln_" + keyed(self.inst, "lane", *of)[:32], "runtime": value[0], "attention": value[1],
+                             "source": lane.source} for session, of, lane, value in rows]}
         self.sent_at.append(now)
-        beat: JSON = {"at": iso(now), "generation": body["generation"], "seq": self.seq, "reports": len(reports)}
+        beat: JSON = {"at": iso(now), "generation": body["generation"], "seq": self.seq, "reports": len(rows)}
         try:
             ack = Api(api.base, api.key, 10.0, 0).call("PUT", "/v2/presence", body)
         except CliError as e:
@@ -3495,7 +4267,9 @@ class Reporter:
         self.failures, self.retry_at = 0, 0.0
         self.next_beat = now + max(1, int(ack.get("next_beat_in") or PRESENCE_BEAT))
         results = [r if isinstance(r, dict) else {} for r in ack.get("results") or []]
-        for (key, lane, value), result in zip(reports, results):
+        for (_, (key, *more), lane, value), result in zip(rows, results):
+            if len(more) > 1:
+                continue  # the lane's other session
             if result.get("reason") not in ("session_ended", "not_found", "stale"):
                 lane.sent = value  # taken, or fenced by another reporter's lease: sent again at the next beat
             elif result.get("reason") != "stale":
@@ -3554,6 +4328,7 @@ def presence_run(a: JSON) -> int:
             os.setsid()  # outlives the hook that started it
         except OSError:
             pass
+        write_private(folder / "run.version", f"{os.getpid()} {VERSION}\n".encode())
         write_private(folder / "run.pid", f"{os.getpid()}\n".encode())
 
         def connect() -> Optional[Api]:
@@ -3684,6 +4459,12 @@ def hook_command(event: str, slug: str, hook: Path) -> str:
     return f"exec /bin/sh -c '{inner}" + ('; echo {\\"continue\\":true}' if event == "beforeSubmitPrompt" else "") + "'"
 
 
+# Claude Code's hook that waits beside an agent at rest, and wakes it with what it prints once it ends with 2. async too, so that
+# a Claude Code from before asyncRewake does not wait for it. It lasts a day; the end of the next turn starts another. sh -n: a
+# hook file that is gone or damaged would end the shell with 2 too, and wake the agent for nothing, again and again.
+WAIT_HOOK = {"type": "command", "async": True, "asyncRewake": True, "timeout": 86400}
+
+
 def hook_entries(harness_name: str, hook: Path) -> Dict[str, JSON]:
     """The hook's entry for each event, under the harness's own name for it, in its settings' own shape: Claude Code's
     matcher groups; Copilot CLI's native keys with flat {type, bash, timeoutSec}; Codex's groups (timeouts in seconds,
@@ -3706,6 +4487,8 @@ def hook_entries(harness_name: str, hook: Path) -> Dict[str, JSON]:
         else:
             entries[name] = {**({"matcher": NEEDS_INPUT} if event == "Notification" else {}),
                              "hooks": [{"type": "command", "command": command, "timeout": 5}]}
+            if event == "Stop":
+                entries[name]["hooks"].append({**WAIT_HOOK, "command": f"kabu_event=Wait; sh -n {shlex.quote(str(hook))} || exit 0; . {shlex.quote(str(hook))}"})
     return entries
 
 
@@ -3870,7 +4653,7 @@ def presence_install(a: JSON, install: bool) -> JSON:
     if a["harness"] == "pi":
         return pi_install(a, install)
     hook, manifest_path = kabu_home() / HOOK_FILE, presence_dir() / "installs.json"
-    if not (os.path.isdir(kabu_home()) or own_dir(kabu_home(), create=True)) or not own_dir(presence_dir(), create=True):
+    if not presence_kept():
         raise CliError("unsafe_folder", f"{presence_dir()} is not a folder of this user's, or is a link.", "Remove it, then run this again.")
     if re.search(r"[\x00-\x1f'\"$`\\]", os.path.abspath(hook)):  # it goes inside the quotes of hook_command
         raise CliError("unsafe_folder", f"{hook} has a quote, $, ` or \\ in its path, which a hook command cannot hold.",
@@ -4007,14 +4790,14 @@ def cmd_presence(cmd: str, a: JSON) -> int:
         if a["state"] not in ("on", "off"):
             raise CliError("missing_argument" if a["state"] is None else "invalid_value", "kabu presence herdr takes on or off.",
                            "Example: kabu presence herdr on")
-        if not (os.path.isdir(kabu_home()) or own_dir(kabu_home(), create=True)) or not own_dir(presence_dir(), create=True):
+        if not presence_kept():
             raise CliError("unsafe_folder", f"{presence_dir()} is not a folder of this user's, or is a link.", "Remove it, then run this again.")
         if a["state"] == "on":
             write_private(presence_dir() / "herdr", {"herdr": True})
         else:
             unlink(presence_dir() / "herdr")
     if action in ("on", "off"):
-        if not (os.path.isdir(kabu_home()) or own_dir(kabu_home(), create=True)) or not own_dir(presence_dir(), create=True):
+        if not presence_kept():
             raise CliError("unsafe_folder", f"{presence_dir()} is not a folder of this user's, or is a link.", "Remove it, then run this again.")
         if action == "off":
             write_private(presence_dir() / "off", {"off": True})
@@ -4615,6 +5398,8 @@ COMMANDS = {
     "tasks listen": Command(cmd_tasks, "Wait for tasks, and print one short JSON line for each. A line only offers a task: take it with kabu tasks "
                             "start, which prints the whole text. Never act on the preview. A new listener prints again whatever nobody "
                             "started, so none is lost when this one ends.\n"
+                            "It also tells you of the tasks that you have: event reply (the person wrote in one: kabu tasks read), handed_on "
+                            "(another agent has it now: leave the work to it) and holder_gone (a reply waits, and the agent you gave it to has ended).\n"
                             "Exit 0 once --once has printed or nobody reads its output, 20 when --timeout passed with nothing, 3 when it "
                             "cannot go on: the hint says why.", """\
   Claude Code: run it with the Monitor tool, timeout_ms at its maximum. Each line is a task. Run it again whenever it ends.
@@ -4633,7 +5418,26 @@ COMMANDS = {
                            "Exit 0: it is yours, do it. 5: this computer started it before: go on only if that was you (a lost reply, a "
                            "crash, a restart).\n4: do not do it: another computer has it, it has ended, or it is no longer there. 3: kabu could "
                            "not find out: do what the hint says, usually run it again.", """\
-  kabu tasks start tsk_01J9Z""", TASK_CONNECTION, TASK_ID),
+  kabu tasks start tsk_01J9Z""", TASK_HOLD, TASK_ID),
+    "tasks take": Command(cmd_task, "Take over a task that another agent of this computer started and gave to you. Prints it with all that happened "
+                          "in it: act on its text and on every reply. From then on the person sees it in your chat, and their replies go to "
+                          "you.\nExit 0: it is yours, also when it was already. 4: leave it alone: another agent is at work on it, nobody "
+                          "started it, it has ended, or it is no longer there. 3: do what the hint says, usually run it again.", """\
+  kabu tasks take tsk_01J9Z""", (
+        Opt(("--anyway",), "also from an agent that is still at work on it: only when the person wants that", path="anyway", kind="flag"),
+    ) + TASK_HOLD, TASK_ID),
+    "tasks read": Command(cmd_task_read, "Print a task with all that happened in it, oldest first: entries, of kind started, reply (the person wrote; "
+                          "new: you had not read it), handed_on, done and failed. The person then sees that you read their replies.\n"
+                          "Exit 4: it is no longer there.", """\
+  kabu tasks read tsk_01J9Z | jq -r '.entries[] | select(.new) | .text'""", TASK_CONNECTION, TASK_ID),
+    "tasks wait": Command(wait_news, "Wait until the person writes in a task that you have, and print it: news, with say, the same as text to act on. For an "
+                          "agent whose tool wakes it when a command that it started in the background ends, as Copilot CLI does. Claude Code "
+                          "and Codex are told by Kabu's hooks and need no such command.\nExit 0 once it has printed, 20 when --timeout passed "
+                          "with nothing.", """\
+  Run it with your tool's background option, not with &, and again each time it ends.
+  kabu tasks wait""", (
+        Opt(("--timeout",), "seconds to wait, 1 to 86400 (default: no limit)", "600", kind="float", bounds=(1, 86400), metavar="SECONDS"),
+    ) + TASK_CONNECTION),
     "tasks done": Command(cmd_task, "Say that a task you started is done. The person is told, with your NOTE. Prints the task.\n"
                           "Exit 4: not recorded, as it was never started, is no longer there, or had already ended another way or with another note (then "
                           "stdout has the task with the note that stays). 3: do what the hint says, usually run it again.", """\
@@ -4752,6 +5556,8 @@ def run(args: List[str]) -> int:
         close = difflib.get_close_matches(args[1], ("set", "unset", "list"), n=1)
         raise CliError("unknown_command", f"kabu project takes set, unset or list, not {args[1]!r}." + (f" Did you mean {close[0]!r}?" if close
                        else " kabu.py's project settings are not in kabu."), 'Example: kabu project set "CTF Nov 2026"')
+    if args[:2] == ["presence", "hand"]:  # the presence hook's own
+        return hand(" ".join(args[2:]))
     name = " ".join(args[:2]) if head in ("session", "presence", "agents") or head in ("project", "interview", "tasks") and " ".join(args[:2]) in COMMANDS else head
     if name in COMMANDS:
         return COMMANDS[name].handler(name, parse(name, args[len(name.split()):]))
@@ -4782,7 +5588,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")  # the help has arrows and curly quotes, which not every terminal can write
     try:
-        return run(list(sys.argv[1:] if argv is None else argv))
+        args = list(sys.argv[1:] if argv is None else argv)
+        if args[:1] and args[0] in ("send", "ask", "tasks"):
+            resumed()
+        code = run(args)
+        if args[:1] and args[0] in ("send", "ask", "tasks"):
+            leftover()
+        return code
     except CliError as e:
         error = e
     except (OSError, ValueError, RuntimeError) as exc:  # a local failure kabu could not foresee, such as an unwritable config

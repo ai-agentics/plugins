@@ -84,6 +84,13 @@
             "type": "command",
             "command": "kabu_event=Stop; [ ! -r \"${CLAUDE_PLUGIN_ROOT}/hooks/presence.sh\" ] || (. \"${CLAUDE_PLUGIN_ROOT}/hooks/presence.sh\") || true",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "kabu_event=Wait; sh -n \"${CLAUDE_PLUGIN_ROOT}/hooks/presence.sh\" || exit 0; . \"${CLAUDE_PLUGIN_ROOT}/hooks/presence.sh\"",
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }
